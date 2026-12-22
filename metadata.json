@@ -1,0 +1,6 @@
+{
+  "name": "STARK SOLUTIONS",
+  "description": "StudyAI — AI-powered personalized learning, adaptive assessment, performance analytics, and intelligent tutoring platform.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
