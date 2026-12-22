@@ -45,6 +45,7 @@ const PORT = Number(process.env['PORT'] ?? 3000);
 const isProduction = process.env['NODE_ENV'] === 'production';
 
 app.disable('x-powered-by');
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '4mb' }));
 
 // File upload middleware (in-memory only, strict size and type allowlist)

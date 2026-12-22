@@ -27,6 +27,9 @@ interface CatalogSubject {
 
 interface LandingPageProps {
   onAuthenticate: () => Promise<void>;
+  onRetrySync?: () => void;
+  onRedirectAuthenticate?: () => Promise<void>;
+  onResetSession?: () => void;
   authError: string | null;
   authBusy: boolean;
 }
@@ -34,7 +37,14 @@ interface LandingPageProps {
 const HERO_IMAGE = '/src/assets/images/stark_ai_core_hero_1797962451930.jpg';
 const LAB_IMAGE = '/src/assets/images/stark_neural_lab_1797962451488.jpg';
 
-export function LandingPage({ onAuthenticate, authError, authBusy }: LandingPageProps) {
+export function LandingPage({
+  onAuthenticate,
+  onRetrySync,
+  onRedirectAuthenticate,
+  onResetSession,
+  authError,
+  authBusy,
+}: LandingPageProps) {
   const [subjects, setSubjects] = useState<CatalogSubject[]>([]);
   const [stats, setStats] = useState({ subjects: 6, topics: 15, courses: 6, assessments: 6 });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -179,8 +189,39 @@ export function LandingPage({ onAuthenticate, authError, authBusy }: LandingPage
               </p>
 
               {authError && (
-                <div className="p-3.5 rounded-lg border border-red-400/40 bg-red-500/10 text-sm text-red-200">
-                  {authError}
+                <div className="p-4 rounded-lg border border-red-400/40 bg-red-500/10 text-sm text-red-200 space-y-3">
+                  <p>{authError}</p>
+                  <div className="flex flex-wrap items-center gap-3 text-xs">
+                    {onRetrySync && (
+                      <button
+                        type="button"
+                        onClick={onRetrySync}
+                        disabled={authBusy}
+                        className="px-3 py-1.5 rounded-md bg-red-400/20 border border-red-300/40 text-red-100 hover:bg-red-400/30 cursor-pointer disabled:opacity-50"
+                      >
+                        Retry Sync
+                      </button>
+                    )}
+                    {onRedirectAuthenticate && authError.toLowerCase().includes('popup') && (
+                      <button
+                        type="button"
+                        onClick={() => void onRedirectAuthenticate()}
+                        disabled={authBusy}
+                        className="px-3 py-1.5 rounded-md bg-[#00E5FF]/20 border border-[#00E5FF]/40 text-[#F5FAFF] hover:bg-[#00E5FF]/30 cursor-pointer disabled:opacity-50"
+                      >
+                        Use Redirect Sign-In
+                      </button>
+                    )}
+                    {onResetSession && (
+                      <button
+                        type="button"
+                        onClick={onResetSession}
+                        className="px-3 py-1.5 rounded-md text-[#8FA9C4] hover:text-[#F5FAFF] cursor-pointer"
+                      >
+                        Sign Out
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
 

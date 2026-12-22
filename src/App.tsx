@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Chart as ChartJS,
   CategoryScale,
@@ -10,7 +10,7 @@ import {
   Tooltip,
   Legend,
 } from 'chart.js';
-import { onAuthStateChanged } from 'firebase/auth';
+import { getRedirectResult, onAuthStateChanged } from 'firebase/auth';
 import {
   BarChart3,
   BookOpen,
@@ -23,7 +23,15 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { auth, authFetch, logOut, signInWithGoogle } from './lib/firebase.ts';
+import {
+  auth,
+  authFetch,
+  formatAuthError,
+  logOut,
+  safeParseJson,
+  signInWithGoogle,
+  signInWithGoogleRedirect,
+} from './lib/firebase.ts';
 import { BootScreen, ParticleField } from './components/HoloCore.tsx';
 import { LandingPage } from './components/LandingPage.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
@@ -49,52 +57,102 @@ ChartJS.register(
 export default function App() {
   const [booting, setBooting] = useState(true);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const [hasFirebaseUser, setHasFirebaseUser] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [activeView, setActiveView] = useState<AppView>('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [preselectAssessmentId, setPreselectAssessmentId] = useState<number | null>(null);
+  const syncInFlightRef = useRef<Promise<boolean> | null>(null);
+
+  const syncProfile = useCallback(async (): Promise<boolean> => {
+    if (syncInFlightRef.current) {
+      return syncInFlightRef.current;
+    }
+
+    const promise = (async () => {
+      try {
+        const res = await authFetch('/api/me');
+        const json = await safeParseJson<{ user?: UserProfile; error?: string }>(res);
+        if (res.ok && json?.user) {
+          setUserProfile(json.user);
+          setAuthError(null);
+          return true;
+        }
+        const message =
+          json?.error ||
+          (res.status === 503
+            ? 'Your account database is waking up. Please retry in a few seconds.'
+            : 'Unable to load your profile. Please try signing in again.');
+        setAuthError(message);
+        return false;
+      } catch (err) {
+        setAuthError(formatAuthError(err));
+        return false;
+      } finally {
+        syncInFlightRef.current = null;
+      }
+    })();
+
+    syncInFlightRef.current = promise;
+    return promise;
+  }, []);
 
   useEffect(() => {
+    // Capture result if user completed a fallback redirect sign-in
+    void getRedirectResult(auth).catch((err) => {
+      setAuthError(formatAuthError(err));
+    });
+
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
+        setHasFirebaseUser(false);
         setUserProfile(null);
         setBooting(false);
         return;
       }
-      try {
-        const res = await authFetch('/api/me');
-        const json = await res.json();
-        if (res.ok && json.user) {
-          setUserProfile(json.user);
-          setAuthError(null);
-        } else {
-          setAuthError(json.error || 'Could not load your account.');
-        }
-      } catch (err) {
-        setAuthError(err instanceof Error ? err.message : 'Unable to sync account.');
-      } finally {
-        setBooting(false);
-      }
+      setHasFirebaseUser(true);
+      await syncProfile();
+      setBooting(false);
     });
     return () => unsubscribe();
-  }, []);
+  }, [syncProfile]);
 
   const handleSignIn = async () => {
     setAuthBusy(true);
     setAuthError(null);
     try {
+      // If user is already signed in with Firebase but profile sync failed, retry sync directly
+      if (auth.currentUser && !userProfile) {
+        const ok = await syncProfile();
+        if (ok) return;
+      }
       await signInWithGoogle();
+      setHasFirebaseUser(true);
+      await syncProfile();
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Sign-in was cancelled or failed.');
+      setAuthError(formatAuthError(err));
     } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleRedirectSignIn = async () => {
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      await signInWithGoogleRedirect();
+    } catch (err) {
+      setAuthError(formatAuthError(err));
       setAuthBusy(false);
     }
   };
 
   const handleSignOut = async () => {
     await logOut();
+    setHasFirebaseUser(false);
     setUserProfile(null);
+    setAuthError(null);
     setActiveView('dashboard');
   };
 
@@ -106,6 +164,9 @@ export default function App() {
     return (
       <LandingPage
         onAuthenticate={handleSignIn}
+        onRetrySync={hasFirebaseUser ? () => void handleSignIn() : undefined}
+        onRedirectAuthenticate={handleRedirectSignIn}
+        onResetSession={hasFirebaseUser ? () => void handleSignOut() : undefined}
         authError={authError}
         authBusy={authBusy}
       />
