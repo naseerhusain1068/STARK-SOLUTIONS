@@ -5,32 +5,17 @@ import fs from 'fs';
 import crypto from 'crypto';
 import multer from 'multer';
 import { z } from 'zod';
-import { and, count, desc, eq, inArray, or } from 'drizzle-orm';
-import { db } from './src/db/index.ts';
 import {
-  assessmentAttempts,
-  assessments,
-  classEnrollments,
-  contactInquiries,
-  courses,
-  learningProgress,
-  questions,
-  recommendations,
-  studentAnswers,
-  studyMaterials,
-  subjects,
-  teacherClasses,
-  topics,
-  tutorMessages,
-  users,
-} from './src/db/schema.ts';
-import { ensureCurriculumSeeded, recomputeRecommendationsForUser } from './src/db/seed.ts';
+  getMemoryStore,
+  nextId,
+  recomputeRecommendationsForUser,
+  type StudyMaterialRow,
+} from './src/lib/memory-store.ts';
 import {
   getWorkspaceUser,
   requireAuth,
   requireRole,
   updateWorkspaceUser,
-  type AuthRequest,
 } from './src/middleware/auth.ts';
 import {
   analyzeDocumentWithAI,
@@ -44,14 +29,6 @@ import {
   computePerformancePrediction,
   determineAdaptiveDifficulty,
 } from './src/lib/ml.ts';
-import { checkSupabaseConnectivity } from './src/lib/supabase-server.ts';
-
-function sanitizeUser<T extends { passwordHash?: string | null }>(
-  user: T,
-): Omit<T, 'passwordHash'> {
-  const { passwordHash: _omit, ...safe } = user;
-  return safe;
-}
 
 const app = express();
 const PORT = Number(process.env['PORT'] ?? 3000);
@@ -77,79 +54,6 @@ const upload = multer({
   },
 });
 
-function isDbConfigured(): boolean {
-  return Boolean(process.env['SQL_HOST'] && process.env['SQL_DB_NAME']);
-}
-
-async function syncDbUserRecord(req: AuthRequest): Promise<void> {
-  if (!req.dbUser || !isDbConfigured()) return;
-  try {
-    const [existing] = await db
-      .select()
-      .from(users)
-      .where(eq(users.email, req.dbUser.email))
-      .limit(1);
-    if (existing) {
-      req.dbUser = {
-        ...req.dbUser,
-        id: existing.id,
-        uid: existing.uid,
-        role: (existing.role as 'student' | 'teacher' | 'admin') || req.dbUser.role,
-        learningLevel: existing.learningLevel,
-        dailyGoalMinutes: existing.dailyGoalMinutes,
-        streakDays: existing.streakDays,
-        totalHours: existing.totalHours,
-        bio: existing.bio,
-        avatarUrl: existing.avatarUrl,
-      };
-    } else {
-      const [created] = await db
-        .insert(users)
-        .values({
-          uid: req.dbUser.uid,
-          email: req.dbUser.email,
-          displayName: req.dbUser.displayName,
-          passwordHash: null,
-          authProvider: req.dbUser.authProvider,
-          role: req.dbUser.role,
-          learningLevel: req.dbUser.learningLevel,
-          dailyGoalMinutes: req.dbUser.dailyGoalMinutes,
-          streakDays: req.dbUser.streakDays,
-          totalHours: req.dbUser.totalHours,
-          bio: req.dbUser.bio,
-          avatarUrl: req.dbUser.avatarUrl,
-        })
-        .returning();
-      if (created) {
-        req.dbUser = { ...req.dbUser, id: created.id, uid: created.uid };
-      }
-    }
-  } catch (error) {
-    console.error('[SYNC DB USER WARNING]', error);
-  }
-}
-
-async function syncDbUser(req: AuthRequest, _res: Response, next: NextFunction): Promise<void> {
-  await syncDbUserRecord(req);
-  next();
-}
-
-// Lazy seed helper (never runs at startup or probes DB eagerly)
-async function safeEnsureSeed(req: AuthRequest, _res: Response, next: NextFunction): Promise<void> {
-  if (!isDbConfigured()) {
-    next();
-    return;
-  }
-  try {
-    await ensureCurriculumSeeded();
-    await syncDbUserRecord(req);
-    next();
-  } catch (error) {
-    console.error('Lazy seed error:', error);
-    next();
-  }
-}
-
 function handleError(res: Response, error: unknown, fallback = 'Request failed.'): void {
   if (error instanceof z.ZodError) {
     res.status(400).json({ error: error.issues[0]?.message ?? 'Invalid input payload.' });
@@ -166,6 +70,22 @@ function parseIntId(raw: string): number | null {
   return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
+function getActiveUser() {
+  const store = getMemoryStore();
+  const profile = getWorkspaceUser();
+  let row = store.users.find((u) => u.id === 1);
+  if (!row) {
+    row = { ...profile, id: 1 };
+    store.users.unshift(row);
+  } else {
+    row.displayName = profile.displayName;
+    row.bio = profile.bio;
+    row.dailyGoalMinutes = profile.dailyGoalMinutes;
+    row.updatedAt = profile.updatedAt;
+  }
+  return row;
+}
+
 // ---------------------------------------------------------------------------
 // Public endpoints
 // ---------------------------------------------------------------------------
@@ -174,47 +94,30 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
 });
 
-app.get('/api/admin/supabase/status', requireAuth, requireRole('admin'), async (_req, res) => {
-  try {
-    const status = await checkSupabaseConnectivity();
-    res.json(status);
-  } catch (error) {
-    handleError(res, error, 'Unable to check Supabase status.');
-  }
-});
+app.get('/api/public/catalog', (_req, res) => {
+  const store = getMemoryStore();
+  const enriched = store.subjects.map((s) => ({
+    id: s.id,
+    slug: s.slug,
+    name: s.name,
+    category: s.category,
+    difficulty: s.difficulty,
+    description: s.description,
+    imageUrl: s.imageUrl,
+    accentHex: s.accentHex,
+    topicsCount: store.topics.filter((t) => t.subjectId === s.id).length,
+    coursesCount: store.courses.filter((c) => c.subjectId === s.id).length,
+  }));
 
-app.get('/api/public/catalog', safeEnsureSeed, async (_req, res) => {
-  try {
-    const subjectRows = await db.select().from(subjects).orderBy(subjects.id);
-    const topicCounts = await db.select().from(topics);
-    const courseRows = await db.select().from(courses);
-    const [{ value: assessmentCount }] = await db.select({ value: count() }).from(assessments);
-
-    const enriched = subjectRows.map((s) => ({
-      id: s.id,
-      slug: s.slug,
-      name: s.name,
-      category: s.category,
-      difficulty: s.difficulty,
-      description: s.description,
-      imageUrl: s.imageUrl,
-      accentHex: s.accentHex,
-      topicsCount: topicCounts.filter((t) => t.subjectId === s.id).length,
-      coursesCount: courseRows.filter((c) => c.subjectId === s.id).length,
-    }));
-
-    res.json({
-      subjects: enriched,
-      stats: {
-        subjects: subjectRows.length,
-        topics: topicCounts.length,
-        courses: courseRows.length,
-        assessments: assessmentCount,
-      },
-    });
-  } catch (error) {
-    handleError(res, error, 'Unable to load catalog.');
-  }
+  res.json({
+    subjects: enriched,
+    stats: {
+      subjects: store.subjects.length,
+      topics: store.topics.length,
+      courses: store.courses.length,
+      assessments: store.assessments.length,
+    },
+  });
 });
 
 const contactSchema = z.object({
@@ -223,10 +126,17 @@ const contactSchema = z.object({
   message: z.string().trim().min(10).max(2000),
 });
 
-app.post('/api/contact', async (req, res) => {
+app.post('/api/contact', (req, res) => {
   try {
     const data = contactSchema.parse(req.body);
-    await db.insert(contactInquiries).values(data);
+    const store = getMemoryStore();
+    store.inquiries.unshift({
+      id: nextId(store, 'inquiries'),
+      name: data.name,
+      email: data.email,
+      message: data.message,
+      createdAt: new Date(),
+    });
     res.status(201).json({ message: 'Your inquiry has been received. Our team will respond shortly.' });
   } catch (error) {
     handleError(res, error, 'Failed to submit inquiry.');
@@ -234,11 +144,11 @@ app.post('/api/contact', async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// Open Workspace Profile (No Authentication Required)
+// Workspace Profile
 // ---------------------------------------------------------------------------
 
 app.get('/api/me', (_req, res) => {
-  res.json({ user: getWorkspaceUser() });
+  res.json({ user: getActiveUser() });
 });
 
 const updateProfileSchema = z.object({
@@ -247,32 +157,15 @@ const updateProfileSchema = z.object({
   dailyGoalMinutes: z.number().int().min(10).max(480).optional(),
 });
 
-app.patch('/api/me', async (req, res) => {
+app.patch('/api/me', (req, res) => {
   try {
     const data = updateProfileSchema.parse(req.body);
-    const nextUser = updateWorkspaceUser({
+    updateWorkspaceUser({
       displayName: data.displayName,
       bio: data.bio,
       dailyGoalMinutes: data.dailyGoalMinutes,
     });
-
-    if (isDbConfigured()) {
-      try {
-        await db
-          .update(users)
-          .set({
-            displayName: nextUser.displayName,
-            bio: nextUser.bio,
-            dailyGoalMinutes: nextUser.dailyGoalMinutes,
-            updatedAt: new Date(),
-          })
-          .where(eq(users.email, nextUser.email));
-      } catch (error) {
-        console.error('[PROFILE DB SYNC WARNING]', error);
-      }
-    }
-
-    res.json({ user: { ...nextUser } });
+    res.json({ user: getActiveUser() });
   } catch (error) {
     handleError(res, error, 'Failed to update profile.');
   }
@@ -282,159 +175,140 @@ app.patch('/api/me', async (req, res) => {
 // Student Dashboard & Recommendations
 // ---------------------------------------------------------------------------
 
-app.get('/api/dashboard', requireAuth, safeEnsureSeed, async (req: AuthRequest, res) => {
-  try {
-    const user = req.dbUser!;
-    const allSubjects = await db.select().from(subjects).orderBy(subjects.id);
-    const allTopics = await db.select().from(topics);
-    const allCourses = await db.select().from(courses);
-    const allAssessments = await db.select().from(assessments);
+app.get('/api/dashboard', requireAuth, (_req, res) => {
+  const store = getMemoryStore();
+  const user = getActiveUser();
 
-    const progressRows = await db
-      .select()
-      .from(learningProgress)
-      .where(eq(learningProgress.userId, user.id));
+  const progressRows = store.progress.filter((p) => p.userId === user.id);
+  const attemptRows = store.attempts
+    .filter((a) => a.userId === user.id)
+    .sort((a, b) => b.completedAt.getTime() - a.completedAt.getTime());
 
-    const attemptRows = await db
-      .select()
-      .from(assessmentAttempts)
-      .where(eq(assessmentAttempts.userId, user.id))
-      .orderBy(desc(assessmentAttempts.completedAt));
+  let recRows = store.recommendations.filter((r) => r.userId === user.id && r.status === 'active');
+  if (recRows.length === 0) {
+    recomputeRecommendationsForUser(store, user.id);
+    recRows = store.recommendations.filter((r) => r.userId === user.id && r.status === 'active');
+  }
 
-    let recRows = await db
-      .select()
-      .from(recommendations)
-      .where(and(eq(recommendations.userId, user.id), eq(recommendations.status, 'active')))
-      .orderBy(desc(recommendations.createdAt));
+  const completedTopics = progressRows.filter((p) => p.status === 'completed').length;
+  const avgScore =
+    attemptRows.length > 0
+      ? Math.round(attemptRows.reduce((s, a) => s + a.scorePercent, 0) / attemptRows.length)
+      : 0;
 
-    if (recRows.length === 0) {
-      await recomputeRecommendationsForUser(user.id);
-      recRows = await db
-        .select()
-        .from(recommendations)
-        .where(and(eq(recommendations.userId, user.id), eq(recommendations.status, 'active')))
-        .orderBy(desc(recommendations.createdAt));
-    }
-
-    const completedTopics = progressRows.filter((p) => p.status === 'completed').length;
-    const avgScore =
-      attemptRows.length > 0
-        ? Math.round(attemptRows.reduce((s, a) => s + a.scorePercent, 0) / attemptRows.length)
+  const subjectPerformance = store.subjects.map((subj) => {
+    const subjTopicIds = new Set(store.topics.filter((t) => t.subjectId === subj.id).map((t) => t.id));
+    const completedInSubj = progressRows.filter(
+      (p) => subjTopicIds.has(p.topicId) && p.status === 'completed',
+    ).length;
+    const subjAssessmentIds = new Set(
+      store.assessments.filter((a) => a.subjectId === subj.id).map((a) => a.id),
+    );
+    const subjAttempts = attemptRows.filter((a) => subjAssessmentIds.has(a.assessmentId));
+    const subjAvg =
+      subjAttempts.length > 0
+        ? Math.round(subjAttempts.reduce((s, a) => s + a.scorePercent, 0) / subjAttempts.length)
         : 0;
 
-    const subjectPerformance = allSubjects.map((subj) => {
-      const subjTopicIds = new Set(allTopics.filter((t) => t.subjectId === subj.id).map((t) => t.id));
-      const completedInSubj = progressRows.filter(
-        (p) => subjTopicIds.has(p.topicId) && p.status === 'completed',
-      ).length;
-      const subjAssessmentIds = new Set(allAssessments.filter((a) => a.subjectId === subj.id).map((a) => a.id));
-      const subjAttempts = attemptRows.filter((a) => subjAssessmentIds.has(a.assessmentId));
-      const subjAvg =
-        subjAttempts.length > 0
-          ? Math.round(subjAttempts.reduce((s, a) => s + a.scorePercent, 0) / subjAttempts.length)
-          : 0;
+    return {
+      id: subj.id,
+      name: subj.name,
+      avgScore: subjAvg,
+      attemptsCount: subjAttempts.length,
+      completedTopics: completedInSubj,
+      totalTopics: subjTopicIds.size,
+    };
+  });
 
-      return {
-        id: subj.id,
-        name: subj.name,
-        avgScore: subjAvg,
-        attemptsCount: subjAttempts.length,
-        completedTopics: completedInSubj,
-        totalTopics: subjTopicIds.size,
-      };
-    });
+  const enrolledSubjectIds = new Set([
+    ...progressRows.map((p) => p.subjectId),
+    ...attemptRows
+      .map((a) => store.assessments.find((x) => x.id === a.assessmentId)?.subjectId)
+      .filter((x): x is number => typeof x === 'number'),
+  ]);
 
-    const enrolledSubjectIds = new Set([
-      ...progressRows.map((p) => p.subjectId),
-      ...attemptRows
-        .map((a) => allAssessments.find((x) => x.id === a.assessmentId)?.subjectId)
-        .filter((x): x is number => typeof x === 'number'),
-    ]);
+  const todayStart = new Date();
+  todayStart.setHours(0, 0, 0, 0);
+  const todayMinutes = progressRows
+    .filter((p) => p.lastAccessedAt >= todayStart)
+    .reduce((sum, p) => sum + p.timeSpentMinutes, 0);
 
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
-    const todayMinutes = progressRows
-      .filter((p) => p.lastAccessedAt >= todayStart)
-      .reduce((sum, p) => sum + p.timeSpentMinutes, 0);
+  const recentAttempts = attemptRows.slice(0, 6).map((a) => {
+    const meta = store.assessments.find((x) => x.id === a.assessmentId);
+    const subj = meta ? store.subjects.find((s) => s.id === meta.subjectId) : undefined;
+    return {
+      id: a.id,
+      assessmentId: a.assessmentId,
+      title: meta?.title ?? 'Assessment',
+      subjectName: subj?.name ?? 'General',
+      scorePercent: Math.round(a.scorePercent),
+      correctCount: a.correctCount,
+      totalCount: a.totalCount,
+      difficultyAchieved: a.difficultyAchieved,
+      completedAt: a.completedAt,
+    };
+  });
 
-    // Recent attempts joined with assessment title
-    const recentAttempts = attemptRows.slice(0, 6).map((a) => {
-      const meta = allAssessments.find((x) => x.id === a.assessmentId);
-      const subj = meta ? allSubjects.find((s) => s.id === meta.subjectId) : undefined;
-      return {
-        id: a.id,
-        assessmentId: a.assessmentId,
-        title: meta?.title ?? 'Assessment',
-        subjectName: subj?.name ?? 'General',
-        scorePercent: Math.round(a.scorePercent),
-        correctCount: a.correctCount,
-        totalCount: a.totalCount,
-        difficultyAchieved: a.difficultyAchieved,
-        completedAt: a.completedAt,
-      };
-    });
+  const prediction = computePerformancePrediction(
+    attemptRows
+      .slice()
+      .reverse()
+      .map((a) => {
+        const meta = store.assessments.find((x) => x.id === a.assessmentId);
+        const subj = meta ? store.subjects.find((s) => s.id === meta.subjectId) : undefined;
+        return {
+          scorePercent: a.scorePercent,
+          completedAt: a.completedAt,
+          durationSec: a.durationSec,
+          subjectName: subj?.name ?? 'General',
+          difficulty: a.difficultyAchieved,
+        };
+      }),
+  );
 
-    const prediction = computePerformancePrediction(
-      attemptRows
-        .slice()
-        .reverse()
-        .map((a) => {
-          const meta = allAssessments.find((x) => x.id === a.assessmentId);
-          const subj = meta ? allSubjects.find((s) => s.id === meta.subjectId) : undefined;
-          return {
-            scorePercent: a.scorePercent,
-            completedAt: a.completedAt,
-            durationSec: a.durationSec,
-            subjectName: subj?.name ?? 'General',
-            difficulty: a.difficultyAchieved,
-          };
-        }),
-    );
-
-    res.json({
-      user,
-      kpis: {
-        totalHours: Number(user.totalHours.toFixed(1)),
-        coursesEnrolled: Math.max(enrolledSubjectIds.size, Math.min(allCourses.length, completedTopics > 0 ? 1 : 0)),
-        totalCoursesAvailable: allCourses.length,
-        topicsCompleted: completedTopics,
-        totalTopics: allTopics.length,
-        avgScore,
-        assessmentsTaken: attemptRows.length,
-        learningLevel: user.learningLevel,
-        streakDays: user.streakDays,
-        dailyGoalMinutes: user.dailyGoalMinutes,
-        todayMinutes,
-      },
-      subjectPerformance,
-      recentAttempts,
-      recommendations: recRows,
-      prediction,
-    });
-  } catch (error) {
-    handleError(res, error, 'Unable to load dashboard.');
-  }
+  res.json({
+    user,
+    kpis: {
+      totalHours: Number(user.totalHours.toFixed(1)),
+      coursesEnrolled: Math.max(
+        enrolledSubjectIds.size,
+        Math.min(store.courses.length, completedTopics > 0 ? 1 : 0),
+      ),
+      totalCoursesAvailable: store.courses.length,
+      topicsCompleted: completedTopics,
+      totalTopics: store.topics.length,
+      avgScore,
+      assessmentsTaken: attemptRows.length,
+      learningLevel: user.learningLevel,
+      streakDays: user.streakDays,
+      dailyGoalMinutes: user.dailyGoalMinutes,
+      todayMinutes,
+    },
+    subjectPerformance,
+    recentAttempts,
+    recommendations: recRows,
+    prediction,
+  });
 });
 
-app.post('/api/recommendations/:id/status', requireAuth, syncDbUser, async (req: AuthRequest, res) => {
+app.post('/api/recommendations/:id/status', requireAuth, (req, res) => {
   try {
     const id = parseIntId(String(req.params['id'] ?? ''));
     if (!id) {
       res.status(400).json({ error: 'Invalid recommendation ID.' });
       return;
     }
-    const schema = z.object({ status: z.enum(['active', 'completed', 'dismissed']) });
-    const { status } = schema.parse(req.body);
-    const [updated] = await db
-      .update(recommendations)
-      .set({ status })
-      .where(and(eq(recommendations.id, id), eq(recommendations.userId, req.dbUser!.id)))
-      .returning();
-    if (!updated) {
+    const { status } = z
+      .object({ status: z.enum(['active', 'completed', 'dismissed']) })
+      .parse(req.body);
+    const store = getMemoryStore();
+    const rec = store.recommendations.find((r) => r.id === id);
+    if (!rec) {
       res.status(404).json({ error: 'Recommendation not found.' });
       return;
     }
-    res.json({ recommendation: updated });
+    rec.status = status;
+    res.json({ recommendation: rec });
   } catch (error) {
     handleError(res, error, 'Failed to update recommendation.');
   }
@@ -444,38 +318,30 @@ app.post('/api/recommendations/:id/status', requireAuth, syncDbUser, async (req:
 // Curriculum & Learning Hub
 // ---------------------------------------------------------------------------
 
-app.get('/api/curriculum', requireAuth, safeEnsureSeed, async (req: AuthRequest, res) => {
-  try {
-    const userId = req.dbUser!.id;
-    const allSubjects = await db.select().from(subjects).orderBy(subjects.id);
-    const allTopics = await db.select().from(topics).orderBy(topics.orderIndex);
-    const allCourses = await db.select().from(courses).orderBy(courses.id);
-    const progressRows = await db
-      .select()
-      .from(learningProgress)
-      .where(eq(learningProgress.userId, userId));
+app.get('/api/curriculum', requireAuth, (_req, res) => {
+  const store = getMemoryStore();
+  const user = getActiveUser();
+  const progressMap = new Map(
+    store.progress.filter((p) => p.userId === user.id).map((p) => [p.topicId, p]),
+  );
 
-    const progressMap = new Map(progressRows.map((p) => [p.topicId, p]));
+  const structured = store.subjects.map((s) => ({
+    ...s,
+    courses: store.courses.filter((c) => c.subjectId === s.id),
+    topics: store.topics
+      .filter((t) => t.subjectId === s.id)
+      .sort((a, b) => a.orderIndex - b.orderIndex)
+      .map((t) => ({
+        ...t,
+        progress: progressMap.get(t.id) ?? {
+          status: 'not_started',
+          masteryScore: 0,
+          timeSpentMinutes: 0,
+        },
+      })),
+  }));
 
-    const structured = allSubjects.map((s) => ({
-      ...s,
-      courses: allCourses.filter((c) => c.subjectId === s.id),
-      topics: allTopics
-        .filter((t) => t.subjectId === s.id)
-        .map((t) => ({
-          ...t,
-          progress: progressMap.get(t.id) ?? {
-            status: 'not_started',
-            masteryScore: 0,
-            timeSpentMinutes: 0,
-          },
-        })),
-    }));
-
-    res.json({ subjects: structured });
-  } catch (error) {
-    handleError(res, error, 'Unable to load curriculum.');
-  }
+  res.json({ subjects: structured });
 });
 
 const topicProgressSchema = z.object({
@@ -484,74 +350,51 @@ const topicProgressSchema = z.object({
   minutesAdded: z.number().int().min(0).max(240).default(15),
 });
 
-app.post('/api/progress/topic', requireAuth, syncDbUser, async (req: AuthRequest, res) => {
+app.post('/api/progress/topic', requireAuth, (req, res) => {
   try {
-    const user = req.dbUser!;
+    const store = getMemoryStore();
+    const user = getActiveUser();
     const data = topicProgressSchema.parse(req.body);
-    const [topicRow] = await db.select().from(topics).where(eq(topics.id, data.topicId)).limit(1);
+    const topicRow = store.topics.find((t) => t.id === data.topicId);
     if (!topicRow) {
       res.status(404).json({ error: 'Topic not found.' });
       return;
     }
 
-    const existing = await db
-      .select()
-      .from(learningProgress)
-      .where(and(eq(learningProgress.userId, user.id), eq(learningProgress.topicId, topicRow.id)))
-      .limit(1);
-
     const masteryScore = data.status === 'completed' ? 100 : data.status === 'in_progress' ? 50 : 0;
-    const prevMinutes = existing[0]?.timeSpentMinutes ?? 0;
-
-    const [saved] = await db
-      .insert(learningProgress)
-      .values({
+    let saved = store.progress.find((p) => p.userId === user.id && p.topicId === topicRow.id);
+    if (saved) {
+      saved.status = data.status;
+      saved.masteryScore = Math.max(masteryScore, saved.masteryScore);
+      saved.timeSpentMinutes += data.minutesAdded;
+      saved.lastAccessedAt = new Date();
+    } else {
+      saved = {
+        id: nextId(store, 'progress'),
         userId: user.id,
         subjectId: topicRow.subjectId,
         topicId: topicRow.id,
         status: data.status,
         masteryScore,
-        timeSpentMinutes: prevMinutes + data.minutesAdded,
+        timeSpentMinutes: data.minutesAdded,
         lastAccessedAt: new Date(),
-      })
-      .onConflictDoUpdate({
-        target: [learningProgress.userId, learningProgress.topicId],
-        set: {
-          status: data.status,
-          masteryScore: Math.max(masteryScore, existing[0]?.masteryScore ?? 0),
-          timeSpentMinutes: prevMinutes + data.minutesAdded,
-          lastAccessedAt: new Date(),
-        },
-      })
-      .returning();
+      };
+      store.progress.push(saved);
+    }
 
-    // Update user total hours & streak
-    const addedHours = data.minutesAdded / 60;
-    const completedCount = (
-      await db
-        .select()
-        .from(learningProgress)
-        .where(and(eq(learningProgress.userId, user.id), eq(learningProgress.status, 'completed')))
+    const completedCount = store.progress.filter(
+      (p) => p.userId === user.id && p.status === 'completed',
     ).length;
-
-    const attempts = await db
-      .select()
-      .from(assessmentAttempts)
-      .where(eq(assessmentAttempts.userId, user.id));
+    const attempts = store.attempts.filter((a) => a.userId === user.id);
     const avgScore =
       attempts.length > 0 ? attempts.reduce((s, a) => s + a.scorePercent, 0) / attempts.length : 0;
 
-    await db
-      .update(users)
-      .set({
-        totalHours: Number((user.totalHours + addedHours).toFixed(2)),
-        streakDays: Math.max(1, user.streakDays),
-        learningLevel: classifyLearningLevel(avgScore, completedCount),
-        updatedAt: new Date(),
-      })
-      .where(eq(users.id, user.id));
+    user.totalHours = Number((user.totalHours + data.minutesAdded / 60).toFixed(2));
+    user.streakDays = Math.max(1, user.streakDays);
+    user.learningLevel = classifyLearningLevel(avgScore, completedCount);
+    user.updatedAt = new Date();
 
-    await recomputeRecommendationsForUser(user.id);
+    recomputeRecommendationsForUser(store, user.id);
     res.json({ progress: saved });
   } catch (error) {
     handleError(res, error, 'Failed to save topic progress.');
@@ -562,61 +405,51 @@ app.post('/api/progress/topic', requireAuth, syncDbUser, async (req: AuthRequest
 // Assessments (Smart Assessment Center)
 // ---------------------------------------------------------------------------
 
-app.get('/api/assessments', requireAuth, safeEnsureSeed, async (req: AuthRequest, res) => {
-  try {
-    const userId = req.dbUser!.id;
-    const allSubjects = await db.select().from(subjects);
-    const allAssessments = await db.select().from(assessments).orderBy(desc(assessments.createdAt));
-    const attempts = await db
-      .select()
-      .from(assessmentAttempts)
-      .where(eq(assessmentAttempts.userId, userId))
-      .orderBy(desc(assessmentAttempts.completedAt));
+app.get('/api/assessments', requireAuth, (_req, res) => {
+  const store = getMemoryStore();
+  const user = getActiveUser();
+  const attempts = store.attempts
+    .filter((a) => a.userId === user.id)
+    .sort((a, b) => b.completedAt.getTime() - a.completedAt.getTime());
 
-    const payload = allAssessments.map((a) => {
-      const subj = allSubjects.find((s) => s.id === a.subjectId);
+  const payload = store.assessments
+    .slice()
+    .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+    .map((a) => {
+      const subj = store.subjects.find((s) => s.id === a.subjectId);
       const userAttempts = attempts.filter((att) => att.assessmentId === a.id);
       return {
         ...a,
         subjectName: subj?.name ?? 'General',
         attemptsCount: userAttempts.length,
         bestScore:
-          userAttempts.length > 0 ? Math.round(Math.max(...userAttempts.map((x) => x.scorePercent))) : null,
+          userAttempts.length > 0
+            ? Math.round(Math.max(...userAttempts.map((x) => x.scorePercent)))
+            : null,
         lastScore: userAttempts[0] ? Math.round(userAttempts[0].scorePercent) : null,
       };
     });
 
-    res.json({ assessments: payload });
-  } catch (error) {
-    handleError(res, error, 'Unable to load assessments.');
-  }
+  res.json({ assessments: payload });
 });
 
-app.get('/api/assessments/:id', requireAuth, async (req: AuthRequest, res) => {
-  try {
-    const id = parseIntId(String(req.params['id'] ?? ''));
-    if (!id) {
-      res.status(400).json({ error: 'Invalid assessment ID.' });
-      return;
-    }
-    const [assessment] = await db.select().from(assessments).where(eq(assessments.id, id)).limit(1);
-    if (!assessment) {
-      res.status(404).json({ error: 'Assessment not found.' });
-      return;
-    }
-    const [subject] = await db
-      .select()
-      .from(subjects)
-      .where(eq(subjects.id, assessment.subjectId))
-      .limit(1);
-    const qRows = await db
-      .select()
-      .from(questions)
-      .where(eq(questions.assessmentId, assessment.id))
-      .orderBy(questions.orderIndex);
-
-    // Do not expose correctIndex prior to submission
-    const safeQuestions = qRows.map((q) => ({
+app.get('/api/assessments/:id', requireAuth, (req, res) => {
+  const id = parseIntId(String(req.params['id'] ?? ''));
+  if (!id) {
+    res.status(400).json({ error: 'Invalid assessment ID.' });
+    return;
+  }
+  const store = getMemoryStore();
+  const assessment = store.assessments.find((a) => a.id === id);
+  if (!assessment) {
+    res.status(404).json({ error: 'Assessment not found.' });
+    return;
+  }
+  const subject = store.subjects.find((s) => s.id === assessment.subjectId);
+  const safeQuestions = store.questions
+    .filter((q) => q.assessmentId === assessment.id)
+    .sort((a, b) => a.orderIndex - b.orderIndex)
+    .map((q) => ({
       id: q.id,
       questionText: q.questionText,
       options: q.options,
@@ -624,16 +457,13 @@ app.get('/api/assessments/:id', requireAuth, async (req: AuthRequest, res) => {
       orderIndex: q.orderIndex,
     }));
 
-    res.json({
-      assessment: {
-        ...assessment,
-        subjectName: subject?.name ?? 'General',
-      },
-      questions: safeQuestions,
-    });
-  } catch (error) {
-    handleError(res, error, 'Failed to load assessment.');
-  }
+  res.json({
+    assessment: {
+      ...assessment,
+      subjectName: subject?.name ?? 'General',
+    },
+    questions: safeQuestions,
+  });
 });
 
 const generateAssessmentSchema = z.object({
@@ -643,10 +473,12 @@ const generateAssessmentSchema = z.object({
   questionCount: z.number().int().min(3).max(10).default(5),
 });
 
-app.post('/api/assessments/generate', requireAuth, syncDbUser, async (req: AuthRequest, res) => {
+app.post('/api/assessments/generate', requireAuth, async (req, res) => {
   try {
     const data = generateAssessmentSchema.parse(req.body);
-    const [subject] = await db.select().from(subjects).where(eq(subjects.id, data.subjectId)).limit(1);
+    const store = getMemoryStore();
+    const user = getActiveUser();
+    const subject = store.subjects.find((s) => s.id === data.subjectId);
     if (!subject) {
       res.status(404).json({ error: 'Subject not found.' });
       return;
@@ -659,43 +491,42 @@ app.post('/api/assessments/generate', requireAuth, syncDbUser, async (req: AuthR
       count: data.questionCount,
     });
 
-    const [createdAssessment] = await db
-      .insert(assessments)
-      .values({
-        title: `${data.topicTitle} (${data.difficulty})`,
-        description: `AI-generated adaptive assessment covering ${data.topicTitle} in ${subject.name}.`,
-        subjectId: subject.id,
-        difficulty: data.difficulty,
-        durationMinutes: Math.max(8, generated.length * 2),
-        totalQuestions: generated.length,
-        createdByUserId: req.dbUser!.id,
-        isAiGenerated: true,
-      })
-      .returning();
+    const createdAssessment = {
+      id: nextId(store, 'assessments'),
+      title: `${data.topicTitle} (${data.difficulty})`,
+      description: `AI-generated adaptive assessment covering ${data.topicTitle} in ${subject.name}.`,
+      subjectId: subject.id,
+      topicId: null,
+      difficulty: data.difficulty,
+      durationMinutes: Math.max(8, generated.length * 2),
+      totalQuestions: generated.length,
+      createdByUserId: user.id,
+      isAiGenerated: true,
+      createdAt: new Date(),
+    };
+    store.assessments.push(createdAssessment);
 
-    const savedQuestions = [];
-    for (let i = 0; i < generated.length; i++) {
-      const q = generated[i];
-      const [insertedQ] = await db
-        .insert(questions)
-        .values({
-          assessmentId: createdAssessment.id,
-          questionText: q.questionText,
-          options: q.options,
-          correctIndex: q.correctIndex,
-          explanation: q.explanation,
-          difficulty: q.difficulty,
-          orderIndex: i + 1,
-        })
-        .returning();
-      savedQuestions.push({
-        id: insertedQ.id,
-        questionText: insertedQ.questionText,
-        options: insertedQ.options,
-        difficulty: insertedQ.difficulty,
-        orderIndex: insertedQ.orderIndex,
-      });
-    }
+    const savedQuestions = generated.map((q, i) => {
+      const inserted = {
+        id: nextId(store, 'questions'),
+        assessmentId: createdAssessment.id,
+        topicId: null,
+        questionText: q.questionText,
+        options: q.options,
+        correctIndex: q.correctIndex,
+        explanation: q.explanation,
+        difficulty: q.difficulty,
+        orderIndex: i + 1,
+      };
+      store.questions.push(inserted);
+      return {
+        id: inserted.id,
+        questionText: inserted.questionText,
+        options: inserted.options,
+        difficulty: inserted.difficulty,
+        orderIndex: inserted.orderIndex,
+      };
+    });
 
     res.status(201).json({
       assessment: { ...createdAssessment, subjectName: subject.name },
@@ -719,7 +550,7 @@ const submitAssessmentSchema = z.object({
     .min(1),
 });
 
-app.post('/api/assessments/:id/submit', requireAuth, syncDbUser, async (req: AuthRequest, res) => {
+app.post('/api/assessments/:id/submit', requireAuth, (req, res) => {
   try {
     const id = parseIntId(String(req.params['id'] ?? ''));
     if (!id) {
@@ -727,22 +558,19 @@ app.post('/api/assessments/:id/submit', requireAuth, syncDbUser, async (req: Aut
       return;
     }
     const payload = submitAssessmentSchema.parse(req.body);
-    const user = req.dbUser!;
+    const store = getMemoryStore();
+    const user = getActiveUser();
 
-    const [assessment] = await db.select().from(assessments).where(eq(assessments.id, id)).limit(1);
+    const assessment = store.assessments.find((a) => a.id === id);
     if (!assessment) {
       res.status(404).json({ error: 'Assessment not found.' });
       return;
     }
 
-    const qRows = await db
-      .select()
-      .from(questions)
-      .where(eq(questions.assessmentId, assessment.id))
-      .orderBy(questions.orderIndex);
-
-    const allTopics = await db.select().from(topics);
-    const topicMap = new Map(allTopics.map((t) => [t.id, t.title]));
+    const qRows = store.questions
+      .filter((q) => q.assessmentId === assessment.id)
+      .sort((a, b) => a.orderIndex - b.orderIndex);
+    const topicMap = new Map(store.topics.map((t) => [t.id, t.title]));
     const answerMap = new Map(payload.answers.map((a) => [a.questionId, a]));
 
     let correctCount = 0;
@@ -788,22 +616,23 @@ app.post('/api/assessments/:id/submit', requireAuth, syncDbUser, async (req: Aut
     const scorePercent = Number(((correctCount / totalCount) * 100).toFixed(1));
     const weakTopics = Array.from(weakTopicTitles);
 
-    const [attempt] = await db
-      .insert(assessmentAttempts)
-      .values({
-        assessmentId: assessment.id,
-        userId: user.id,
-        scorePercent,
-        correctCount,
-        totalCount,
-        difficultyAchieved: adaptiveDiff,
-        durationSec: payload.durationSec,
-        weakTopics,
-      })
-      .returning();
+    const attempt = {
+      id: nextId(store, 'attempts'),
+      assessmentId: assessment.id,
+      userId: user.id,
+      scorePercent,
+      correctCount,
+      totalCount,
+      difficultyAchieved: adaptiveDiff,
+      durationSec: payload.durationSec,
+      weakTopics,
+      completedAt: new Date(),
+    };
+    store.attempts.push(attempt);
 
     for (const item of breakdown) {
-      await db.insert(studentAnswers).values({
+      store.answers.push({
+        id: nextId(store, 'answers'),
         assessmentId: assessment.id,
         attemptId: attempt.id,
         userId: user.id,
@@ -814,30 +643,18 @@ app.post('/api/assessments/:id/submit', requireAuth, syncDbUser, async (req: Aut
       });
     }
 
-    // Update user learning level & hours
-    const allAttempts = await db
-      .select()
-      .from(assessmentAttempts)
-      .where(eq(assessmentAttempts.userId, user.id));
+    const allAttempts = store.attempts.filter((a) => a.userId === user.id);
     const avgScore = allAttempts.reduce((s, a) => s + a.scorePercent, 0) / allAttempts.length;
-    const completedTopicsCount = (
-      await db
-        .select()
-        .from(learningProgress)
-        .where(and(eq(learningProgress.userId, user.id), eq(learningProgress.status, 'completed')))
+    const completedTopicsCount = store.progress.filter(
+      (p) => p.userId === user.id && p.status === 'completed',
     ).length;
 
-    await db
-      .update(users)
-      .set({
-        totalHours: Number((user.totalHours + Math.max(0.1, payload.durationSec / 3600)).toFixed(2)),
-        streakDays: Math.max(1, user.streakDays),
-        learningLevel: classifyLearningLevel(avgScore, completedTopicsCount),
-        updatedAt: new Date(),
-      })
-      .where(eq(users.id, user.id));
+    user.totalHours = Number((user.totalHours + Math.max(0.1, payload.durationSec / 3600)).toFixed(2));
+    user.streakDays = Math.max(1, user.streakDays);
+    user.learningLevel = classifyLearningLevel(avgScore, completedTopicsCount);
+    user.updatedAt = new Date();
 
-    await recomputeRecommendationsForUser(user.id);
+    recomputeRecommendationsForUser(store, user.id);
 
     res.json({
       attempt,
@@ -859,154 +676,136 @@ app.post('/api/assessments/:id/submit', requireAuth, syncDbUser, async (req: Aut
 // AI Performance Analytics
 // ---------------------------------------------------------------------------
 
-app.get('/api/analytics', requireAuth, safeEnsureSeed, async (req: AuthRequest, res) => {
-  try {
-    const userId = req.dbUser!.id;
-    const allSubjects = await db.select().from(subjects).orderBy(subjects.id);
-    const allTopics = await db.select().from(topics);
-    const allAssessments = await db.select().from(assessments);
+app.get('/api/analytics', requireAuth, (_req, res) => {
+  const store = getMemoryStore();
+  const user = getActiveUser();
 
-    const attempts = await db
-      .select()
-      .from(assessmentAttempts)
-      .where(eq(assessmentAttempts.userId, userId))
-      .orderBy(assessmentAttempts.completedAt);
+  const attempts = store.attempts
+    .filter((a) => a.userId === user.id)
+    .sort((a, b) => a.completedAt.getTime() - b.completedAt.getTime());
+  const progressRows = store.progress.filter((p) => p.userId === user.id);
+  const answerRows = store.answers.filter((a) => a.userId === user.id);
 
-    const progressRows = await db
-      .select()
-      .from(learningProgress)
-      .where(eq(learningProgress.userId, userId));
+  const accuracyPercent =
+    answerRows.length > 0
+      ? Math.round((answerRows.filter((a) => a.isCorrect).length / answerRows.length) * 100)
+      : 0;
 
-    const answerRows = await db
-      .select()
-      .from(studentAnswers)
-      .where(eq(studentAnswers.userId, userId));
-
-    const accuracyPercent =
-      answerRows.length > 0
-        ? Math.round((answerRows.filter((a) => a.isCorrect).length / answerRows.length) * 100)
+  const subjectStats = store.subjects.map((s) => {
+    const aIds = new Set(store.assessments.filter((a) => a.subjectId === s.id).map((a) => a.id));
+    const sAtt = attempts.filter((a) => aIds.has(a.assessmentId));
+    const avg =
+      sAtt.length > 0
+        ? Math.round(sAtt.reduce((sum, x) => sum + x.scorePercent, 0) / sAtt.length)
         : 0;
+    const tIds = new Set(store.topics.filter((t) => t.subjectId === s.id).map((t) => t.id));
+    const done = progressRows.filter((p) => tIds.has(p.topicId) && p.status === 'completed').length;
+    return {
+      subject: s.name,
+      averageScore: avg,
+      attempts: sAtt.length,
+      topicMastery: tIds.size > 0 ? Math.round((done / tIds.size) * 100) : 0,
+    };
+  });
 
-    const subjectStats = allSubjects.map((s) => {
-      const aIds = new Set(allAssessments.filter((a) => a.subjectId === s.id).map((a) => a.id));
-      const sAtt = attempts.filter((a) => aIds.has(a.assessmentId));
-      const avg =
-        sAtt.length > 0 ? Math.round(sAtt.reduce((sum, x) => sum + x.scorePercent, 0) / sAtt.length) : 0;
-      const tIds = new Set(allTopics.filter((t) => t.subjectId === s.id).map((t) => t.id));
-      const done = progressRows.filter((p) => tIds.has(p.topicId) && p.status === 'completed').length;
-      return {
-        subject: s.name,
-        averageScore: avg,
-        attempts: sAtt.length,
-        topicMastery: tIds.size > 0 ? Math.round((done / tIds.size) * 100) : 0,
-      };
+  const weeklyMap = new Map<string, { label: string; scores: number[]; minutes: number }>();
+  const dayFormatter = new Intl.DateTimeFormat('en-US', { weekday: 'short' });
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date();
+    d.setDate(d.getDate() - i);
+    weeklyMap.set(d.toISOString().slice(0, 10), {
+      label: dayFormatter.format(d),
+      scores: [],
+      minutes: 0,
     });
-
-    // Weekly timeline (last 7 days)
-    const weeklyMap = new Map<string, { label: string; scores: number[]; minutes: number }>();
-    const dayFormatter = new Intl.DateTimeFormat('en-US', { weekday: 'short' });
-    for (let i = 6; i >= 0; i--) {
-      const d = new Date();
-      d.setDate(d.getDate() - i);
-      const key = d.toISOString().slice(0, 10);
-      weeklyMap.set(key, { label: dayFormatter.format(d), scores: [], minutes: 0 });
-    }
-    for (const att of attempts) {
-      const key = new Date(att.completedAt).toISOString().slice(0, 10);
-      if (weeklyMap.has(key)) {
-        weeklyMap.get(key)!.scores.push(att.scorePercent);
-        weeklyMap.get(key)!.minutes += Math.round(att.durationSec / 60);
-      }
-    }
-    for (const lp of progressRows) {
-      const key = new Date(lp.lastAccessedAt).toISOString().slice(0, 10);
-      if (weeklyMap.has(key)) {
-        weeklyMap.get(key)!.minutes += lp.timeSpentMinutes;
-      }
-    }
-
-    const weeklyProgress = Array.from(weeklyMap.values()).map((entry) => ({
-      label: entry.label,
-      avgScore:
-        entry.scores.length > 0
-          ? Math.round(entry.scores.reduce((a, b) => a + b, 0) / entry.scores.length)
-          : null,
-      studyMinutes: entry.minutes,
-    }));
-
-    // Monthly series (attempts aggregated chronologically across last 6 months)
-    const monthFormatter = new Intl.DateTimeFormat('en-US', { month: 'short' });
-    const monthlyBuckets = new Map<string, { label: string; scores: number[] }>();
-    for (let i = 5; i >= 0; i--) {
-      const d = new Date();
-      d.setMonth(d.getMonth() - i);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-      monthlyBuckets.set(key, { label: monthFormatter.format(d), scores: [] });
-    }
-    for (const att of attempts) {
-      const d = new Date(att.completedAt);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-      if (monthlyBuckets.has(key)) {
-        monthlyBuckets.get(key)!.scores.push(att.scorePercent);
-      }
-    }
-    const monthlyProgress = Array.from(monthlyBuckets.values()).map((b) => ({
-      label: b.label,
-      avgScore:
-        b.scores.length > 0 ? Math.round(b.scores.reduce((x, y) => x + y, 0) / b.scores.length) : null,
-      attempts: b.scores.length,
-    }));
-
-    const prediction = computePerformancePrediction(
-      attempts.map((a) => {
-        const meta = allAssessments.find((x) => x.id === a.assessmentId);
-        const subj = meta ? allSubjects.find((s) => s.id === meta.subjectId) : undefined;
-        return {
-          scorePercent: a.scorePercent,
-          completedAt: a.completedAt,
-          durationSec: a.durationSec,
-          subjectName: subj?.name ?? 'General',
-          difficulty: a.difficultyAchieved,
-        };
-      }),
-    );
-
-    const scoreHistory = attempts.map((a, idx) => ({
-      label: `Attempt ${idx + 1}`,
-      score: Math.round(a.scorePercent),
-      date: a.completedAt,
-    }));
-
-    res.json({
-      accuracyPercent,
-      totalAttempts: attempts.length,
-      totalQuestionsAnswered: answerRows.length,
-      subjectStats,
-      weeklyProgress,
-      monthlyProgress,
-      scoreHistory,
-      prediction,
-    });
-  } catch (error) {
-    handleError(res, error, 'Unable to load analytics.');
   }
+  for (const att of attempts) {
+    const key = att.completedAt.toISOString().slice(0, 10);
+    if (weeklyMap.has(key)) {
+      weeklyMap.get(key)!.scores.push(att.scorePercent);
+      weeklyMap.get(key)!.minutes += Math.round(att.durationSec / 60);
+    }
+  }
+  for (const lp of progressRows) {
+    const key = lp.lastAccessedAt.toISOString().slice(0, 10);
+    if (weeklyMap.has(key)) {
+      weeklyMap.get(key)!.minutes += lp.timeSpentMinutes;
+    }
+  }
+
+  const weeklyProgress = Array.from(weeklyMap.values()).map((entry) => ({
+    label: entry.label,
+    avgScore:
+      entry.scores.length > 0
+        ? Math.round(entry.scores.reduce((a, b) => a + b, 0) / entry.scores.length)
+        : null,
+    studyMinutes: entry.minutes,
+  }));
+
+  const monthFormatter = new Intl.DateTimeFormat('en-US', { month: 'short' });
+  const monthlyBuckets = new Map<string, { label: string; scores: number[] }>();
+  for (let i = 5; i >= 0; i--) {
+    const d = new Date();
+    d.setMonth(d.getMonth() - i);
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    monthlyBuckets.set(key, { label: monthFormatter.format(d), scores: [] });
+  }
+  for (const att of attempts) {
+    const key = `${att.completedAt.getFullYear()}-${String(att.completedAt.getMonth() + 1).padStart(2, '0')}`;
+    if (monthlyBuckets.has(key)) {
+      monthlyBuckets.get(key)!.scores.push(att.scorePercent);
+    }
+  }
+  const monthlyProgress = Array.from(monthlyBuckets.values()).map((b) => ({
+    label: b.label,
+    avgScore:
+      b.scores.length > 0 ? Math.round(b.scores.reduce((x, y) => x + y, 0) / b.scores.length) : null,
+    attempts: b.scores.length,
+  }));
+
+  const prediction = computePerformancePrediction(
+    attempts.map((a) => {
+      const meta = store.assessments.find((x) => x.id === a.assessmentId);
+      const subj = meta ? store.subjects.find((s) => s.id === meta.subjectId) : undefined;
+      return {
+        scorePercent: a.scorePercent,
+        completedAt: a.completedAt,
+        durationSec: a.durationSec,
+        subjectName: subj?.name ?? 'General',
+        difficulty: a.difficultyAchieved,
+      };
+    }),
+  );
+
+  const scoreHistory = attempts.map((a, idx) => ({
+    label: `Attempt ${idx + 1}`,
+    score: Math.round(a.scorePercent),
+    date: a.completedAt,
+  }));
+
+  res.json({
+    accuracyPercent,
+    totalAttempts: attempts.length,
+    totalQuestionsAnswered: answerRows.length,
+    subjectStats,
+    weeklyProgress,
+    monthlyProgress,
+    scoreHistory,
+    prediction,
+  });
 });
 
 // ---------------------------------------------------------------------------
 // STARK AI Tutor
 // ---------------------------------------------------------------------------
 
-app.get('/api/tutor/messages', requireAuth, syncDbUser, async (req: AuthRequest, res) => {
-  try {
-    const messages = await db
-      .select()
-      .from(tutorMessages)
-      .where(eq(tutorMessages.userId, req.dbUser!.id))
-      .orderBy(tutorMessages.createdAt);
-    res.json({ messages });
-  } catch (error) {
-    handleError(res, error, 'Failed to fetch tutor conversation.');
-  }
+app.get('/api/tutor/messages', requireAuth, (_req, res) => {
+  const store = getMemoryStore();
+  const user = getActiveUser();
+  const messages = store.tutorMessages
+    .filter((m) => m.userId === user.id)
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+  res.json({ messages });
 });
 
 const tutorChatSchema = z.object({
@@ -1014,58 +813,50 @@ const tutorChatSchema = z.object({
   topicContext: z.string().trim().max(120).optional(),
 });
 
-app.post('/api/tutor/chat', requireAuth, syncDbUser, async (req: AuthRequest, res) => {
+app.post('/api/tutor/chat', requireAuth, async (req, res) => {
   try {
-    const user = req.dbUser!;
+    const store = getMemoryStore();
+    const user = getActiveUser();
     const data = tutorChatSchema.parse(req.body);
 
-    const history = await db
-      .select()
-      .from(tutorMessages)
-      .where(eq(tutorMessages.userId, user.id))
-      .orderBy(tutorMessages.createdAt);
+    const history = store.tutorMessages
+      .filter((m) => m.userId === user.id)
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
 
-    const recentAttempts = await db
-      .select()
-      .from(assessmentAttempts)
-      .where(eq(assessmentAttempts.userId, user.id))
-      .orderBy(desc(assessmentAttempts.completedAt))
-      .limit(5);
+    const recentAttempts = store.attempts
+      .filter((a) => a.userId === user.id)
+      .sort((a, b) => b.completedAt.getTime() - a.completedAt.getTime())
+      .slice(0, 5);
 
     const weakTopics = Array.from(
-      new Set(recentAttempts.flatMap((a) => a.weakTopics ?? [])),
+      new Set(recentAttempts.flatMap((a) => a.weakTopics)),
     ).slice(0, 5);
 
     const replyText = await generateTutorReply({
       prompt: data.message,
       topicContext: data.topicContext ?? 'General',
-      history: history.map((h) => ({
-        role: h.role === 'assistant' ? 'assistant' : 'user',
-        content: h.content,
-      })),
+      history: history.map((h) => ({ role: h.role, content: h.content })),
       studentLevel: user.learningLevel,
       weakTopics,
     });
 
-    const [savedUser] = await db
-      .insert(tutorMessages)
-      .values({
-        userId: user.id,
-        role: 'user',
-        content: data.message,
-        topicContext: data.topicContext ?? 'General',
-      })
-      .returning();
-
-    const [savedAssistant] = await db
-      .insert(tutorMessages)
-      .values({
-        userId: user.id,
-        role: 'assistant',
-        content: replyText,
-        topicContext: data.topicContext ?? 'General',
-      })
-      .returning();
+    const savedUser = {
+      id: nextId(store, 'tutorMessages'),
+      userId: user.id,
+      role: 'user' as const,
+      content: data.message,
+      topicContext: data.topicContext ?? 'General',
+      createdAt: new Date(),
+    };
+    const savedAssistant = {
+      id: nextId(store, 'tutorMessages'),
+      userId: user.id,
+      role: 'assistant' as const,
+      content: replyText,
+      topicContext: data.topicContext ?? 'General',
+      createdAt: new Date(),
+    };
+    store.tutorMessages.push(savedUser, savedAssistant);
 
     res.json({ userMessage: savedUser, assistantMessage: savedAssistant });
   } catch (error) {
@@ -1073,47 +864,32 @@ app.post('/api/tutor/chat', requireAuth, syncDbUser, async (req: AuthRequest, re
   }
 });
 
-app.delete('/api/tutor/messages', requireAuth, syncDbUser, async (req: AuthRequest, res) => {
-  try {
-    await db.delete(tutorMessages).where(eq(tutorMessages.userId, req.dbUser!.id));
-    res.json({ ok: true });
-  } catch (error) {
-    handleError(res, error, 'Failed to clear conversation.');
-  }
+app.delete('/api/tutor/messages', requireAuth, (_req, res) => {
+  const store = getMemoryStore();
+  const user = getActiveUser();
+  store.tutorMessages = store.tutorMessages.filter((m) => m.userId !== user.id);
+  res.json({ ok: true });
 });
 
 // ---------------------------------------------------------------------------
 // Study Materials & PDF Upload / AI Analysis
 // ---------------------------------------------------------------------------
 
-app.get('/api/materials', requireAuth, safeEnsureSeed, async (req: AuthRequest, res) => {
-  try {
-    const user = req.dbUser!;
-    const allSubjects = await db.select().from(subjects);
-    const rows =
-      user.role === 'admin' || user.role === 'teacher'
-        ? await db.select().from(studyMaterials).orderBy(desc(studyMaterials.createdAt))
-        : await db
-            .select()
-            .from(studyMaterials)
-            .where(or(eq(studyMaterials.userId, user.id), eq(studyMaterials.isShared, true)))
-            .orderBy(desc(studyMaterials.createdAt));
-
-    const enriched = rows.map((m) => ({
+app.get('/api/materials', requireAuth, (_req, res) => {
+  const store = getMemoryStore();
+  const enriched = store.materials
+    .slice()
+    .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+    .map((m) => ({
       ...m,
-      subjectName: allSubjects.find((s) => s.id === m.subjectId)?.name ?? 'General',
+      subjectName: store.subjects.find((s) => s.id === m.subjectId)?.name ?? 'General',
     }));
-
-    res.json({ materials: enriched });
-  } catch (error) {
-    handleError(res, error, 'Failed to load study materials.');
-  }
+  res.json({ materials: enriched });
 });
 
 app.post(
   '/api/materials/upload',
   requireAuth,
-  syncDbUser,
   (req, res, next) => {
     upload.single('file')(req, res, (err) => {
       if (err) {
@@ -1123,18 +899,20 @@ app.post(
       next();
     });
   },
-  async (req: AuthRequest, res) => {
+  async (req, res) => {
     try {
-      const user = req.dbUser!;
+      const store = getMemoryStore();
+      const user = getActiveUser();
       const file = req.file;
       if (!file) {
         res.status(400).json({ error: 'Please select a PDF, TXT, or Markdown file to upload.' });
         return;
       }
 
-      const title = String(req.body?.title ?? file.originalname.replace(/\.[^.]+$/, '')).trim().slice(0, 140);
+      const title = String(req.body?.title ?? file.originalname.replace(/\.[^.]+$/, ''))
+        .trim()
+        .slice(0, 140);
       const rawSubjectId = req.body?.subjectId ? parseIntId(String(req.body.subjectId)) : null;
-      const isShared = user.role === 'teacher' || user.role === 'admin';
 
       const base64Data = file.buffer.toString('base64');
       const analysis = await analyzeDocumentWithAI({
@@ -1143,24 +921,21 @@ app.post(
         fileName: file.originalname,
       });
 
-      const wordCount = analysis.extractedText
-        .split(/\s+/)
-        .filter(Boolean).length;
-
-      const [saved] = await db
-        .insert(studyMaterials)
-        .values({
-          userId: user.id,
-          subjectId: rawSubjectId,
-          title: title || file.originalname,
-          fileName: path.basename(file.originalname),
-          mimeType: file.mimetype || 'application/pdf',
-          extractedText: analysis.extractedText,
-          summary: analysis.summary,
-          wordCount,
-          isShared,
-        })
-        .returning();
+      const wordCount = analysis.extractedText.split(/\s+/).filter(Boolean).length;
+      const saved: StudyMaterialRow = {
+        id: nextId(store, 'materials'),
+        userId: user.id,
+        subjectId: rawSubjectId,
+        title: title || file.originalname,
+        fileName: path.basename(file.originalname),
+        mimeType: file.mimetype || 'application/pdf',
+        extractedText: analysis.extractedText,
+        summary: analysis.summary,
+        wordCount,
+        isShared: true,
+        createdAt: new Date(),
+      };
+      store.materials.push(saved);
 
       res.status(201).json({ material: saved });
     } catch (error) {
@@ -1169,20 +944,7 @@ app.post(
   },
 );
 
-async function getAccessibleMaterial(materialId: number, user: AuthRequest['dbUser']) {
-  const [mat] = await db
-    .select()
-    .from(studyMaterials)
-    .where(eq(studyMaterials.id, materialId))
-    .limit(1);
-  if (!mat || !user) return null;
-  if (mat.isShared || mat.userId === user.id || user.role === 'admin' || user.role === 'teacher') {
-    return mat;
-  }
-  return null;
-}
-
-app.post('/api/materials/:id/ask', requireAuth, syncDbUser, async (req: AuthRequest, res) => {
+app.post('/api/materials/:id/ask', requireAuth, async (req, res) => {
   try {
     const id = parseIntId(String(req.params['id'] ?? ''));
     if (!id) {
@@ -1190,7 +952,7 @@ app.post('/api/materials/:id/ask', requireAuth, syncDbUser, async (req: AuthRequ
       return;
     }
     const { question } = z.object({ question: z.string().trim().min(2).max(1000) }).parse(req.body);
-    const mat = await getAccessibleMaterial(id, req.dbUser);
+    const mat = getMemoryStore().materials.find((m) => m.id === id);
     if (!mat) {
       res.status(404).json({ error: 'Study material not found.' });
       return;
@@ -1206,14 +968,14 @@ app.post('/api/materials/:id/ask', requireAuth, syncDbUser, async (req: AuthRequ
   }
 });
 
-app.post('/api/materials/:id/summarize', requireAuth, syncDbUser, async (req: AuthRequest, res) => {
+app.post('/api/materials/:id/summarize', requireAuth, async (req, res) => {
   try {
     const id = parseIntId(String(req.params['id'] ?? ''));
     if (!id) {
       res.status(400).json({ error: 'Invalid material ID.' });
       return;
     }
-    const mat = await getAccessibleMaterial(id, req.dbUser);
+    const mat = getMemoryStore().materials.find((m) => m.id === id);
     if (!mat) {
       res.status(404).json({ error: 'Study material not found.' });
       return;
@@ -1222,36 +984,34 @@ app.post('/api/materials/:id/summarize', requireAuth, syncDbUser, async (req: Au
       title: mat.title,
       notes: mat.extractedText || mat.summary,
     });
-    await db
-      .update(studyMaterials)
-      .set({ summary })
-      .where(eq(studyMaterials.id, mat.id));
+    mat.summary = summary;
     res.json({ summary });
   } catch (error) {
     handleError(res, error, 'Unable to summarize notes.');
   }
 });
 
-app.post('/api/materials/:id/quiz', requireAuth, syncDbUser, async (req: AuthRequest, res) => {
+app.post('/api/materials/:id/quiz', requireAuth, async (req, res) => {
   try {
     const id = parseIntId(String(req.params['id'] ?? ''));
     if (!id) {
       res.status(400).json({ error: 'Invalid material ID.' });
       return;
     }
-    const mat = await getAccessibleMaterial(id, req.dbUser);
+    const store = getMemoryStore();
+    const user = getActiveUser();
+    const mat = store.materials.find((m) => m.id === id);
     if (!mat) {
       res.status(404).json({ error: 'Study material not found.' });
       return;
     }
 
-    const fallbackSubj = (await db.select().from(subjects).limit(1))[0];
-    const subjectId = mat.subjectId ?? fallbackSubj?.id;
+    const subjectId = mat.subjectId ?? store.subjects[0]?.id;
     if (!subjectId) {
       res.status(400).json({ error: 'No subjects available to link this quiz.' });
       return;
     }
-    const [subj] = await db.select().from(subjects).where(eq(subjects.id, subjectId)).limit(1);
+    const subj = store.subjects.find((s) => s.id === subjectId);
 
     const generated = await generateQuizQuestions({
       subject: subj?.name ?? 'General',
@@ -1261,24 +1021,27 @@ app.post('/api/materials/:id/quiz', requireAuth, syncDbUser, async (req: AuthReq
       contextText: mat.extractedText || mat.summary,
     });
 
-    const [createdAssessment] = await db
-      .insert(assessments)
-      .values({
-        title: `Practice Quiz: ${mat.title}`,
-        description: `Generated directly from uploaded notes (${mat.fileName}).`,
-        subjectId,
-        difficulty: 'Intermediate',
-        durationMinutes: 10,
-        totalQuestions: generated.length,
-        createdByUserId: req.dbUser!.id,
-        isAiGenerated: true,
-      })
-      .returning();
+    const createdAssessment = {
+      id: nextId(store, 'assessments'),
+      title: `Practice Quiz: ${mat.title}`,
+      description: `Generated directly from uploaded notes (${mat.fileName}).`,
+      subjectId,
+      topicId: null,
+      difficulty: 'Intermediate',
+      durationMinutes: 10,
+      totalQuestions: generated.length,
+      createdByUserId: user.id,
+      isAiGenerated: true,
+      createdAt: new Date(),
+    };
+    store.assessments.push(createdAssessment);
 
     for (let i = 0; i < generated.length; i++) {
       const q = generated[i];
-      await db.insert(questions).values({
+      store.questions.push({
+        id: nextId(store, 'questions'),
         assessmentId: createdAssessment.id,
+        topicId: null,
         questionText: q.questionText,
         options: q.options,
         correctIndex: q.correctIndex,
@@ -1295,82 +1058,65 @@ app.post('/api/materials/:id/quiz', requireAuth, syncDbUser, async (req: AuthReq
 });
 
 // ---------------------------------------------------------------------------
-// Teacher Dashboard
+// Teacher Desk
 // ---------------------------------------------------------------------------
 
-app.get('/api/teacher/overview', requireAuth, requireRole('teacher', 'admin'), safeEnsureSeed, async (req: AuthRequest, res) => {
-  try {
-    const user = req.dbUser!;
-    const allSubjects = await db.select().from(subjects);
-    const students = await db.select().from(users).where(eq(users.role, 'student'));
-    const allAttempts = await db.select().from(assessmentAttempts).orderBy(desc(assessmentAttempts.completedAt));
-    const allProgress = await db.select().from(learningProgress);
-    const classes =
-      user.role === 'admin'
-        ? await db.select().from(teacherClasses).orderBy(desc(teacherClasses.createdAt))
-        : await db
-            .select()
-            .from(teacherClasses)
-            .where(eq(teacherClasses.teacherUserId, user.id))
-            .orderBy(desc(teacherClasses.createdAt));
+app.get('/api/teacher/overview', requireAuth, requireRole('teacher', 'admin'), (_req, res) => {
+  const store = getMemoryStore();
+  const students = store.users.filter((u) => u.role === 'student');
 
-    const enrollments = classes.length
-      ? await db
-          .select()
-          .from(classEnrollments)
-          .where(inArray(classEnrollments.classId, classes.map((c) => c.id)))
-      : [];
+  const studentSummaries = students.map((st) => {
+    const stAttempts = store.attempts.filter((a) => a.userId === st.id);
+    const avg =
+      stAttempts.length > 0
+        ? Math.round(stAttempts.reduce((sum, a) => sum + a.scorePercent, 0) / stAttempts.length)
+        : null;
+    const doneTopics = store.progress.filter(
+      (p) => p.userId === st.id && p.status === 'completed',
+    ).length;
+    return {
+      id: st.id,
+      displayName: st.displayName,
+      email: st.email,
+      learningLevel: st.learningLevel,
+      totalHours: Number(st.totalHours.toFixed(1)),
+      assessmentsTaken: stAttempts.length,
+      avgScore: avg,
+      topicsCompleted: doneTopics,
+      needsSupport: avg !== null && avg < 60,
+    };
+  });
 
-    const studentSummaries = students.map((st) => {
-      const stAttempts = allAttempts.filter((a) => a.userId === st.id);
-      const avg =
-        stAttempts.length > 0
-          ? Math.round(stAttempts.reduce((sum, a) => sum + a.scorePercent, 0) / stAttempts.length)
-          : null;
-      const doneTopics = allProgress.filter((p) => p.userId === st.id && p.status === 'completed').length;
-      return {
-        id: st.id,
-        displayName: st.displayName,
-        email: st.email,
-        learningLevel: st.learningLevel,
-        totalHours: Number(st.totalHours.toFixed(1)),
-        assessmentsTaken: stAttempts.length,
-        avgScore: avg,
-        topicsCompleted: doneTopics,
-        needsSupport: avg !== null && avg < 60,
-      };
-    });
-
-    const enrichedClasses = classes.map((c) => ({
+  const enrichedClasses = store.classes
+    .slice()
+    .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+    .map((c) => ({
       ...c,
-      subjectName: allSubjects.find((s) => s.id === c.subjectId)?.name ?? 'General',
-      studentCount: enrollments.filter((e) => e.classId === c.id).length,
+      subjectName: store.subjects.find((s) => s.id === c.subjectId)?.name ?? 'General',
+      studentCount: 0,
     }));
 
-    const struggling = studentSummaries.filter((s) => s.needsSupport);
-    const scoredStudents = studentSummaries.filter((s) => s.avgScore !== null);
-    const classAverage =
-      scoredStudents.length > 0
-        ? Math.round(
-            scoredStudents.reduce((sum, s) => sum + (s.avgScore ?? 0), 0) / scoredStudents.length,
-          )
-        : 0;
+  const struggling = studentSummaries.filter((s) => s.needsSupport);
+  const scoredStudents = studentSummaries.filter((s) => s.avgScore !== null);
+  const classAverage =
+    scoredStudents.length > 0
+      ? Math.round(
+          scoredStudents.reduce((sum, s) => sum + (s.avgScore ?? 0), 0) / scoredStudents.length,
+        )
+      : 0;
 
-    res.json({
-      stats: {
-        totalStudents: students.length,
-        totalClasses: classes.length,
-        classAverage,
-        strugglingCount: struggling.length,
-      },
-      classes: enrichedClasses,
-      students: studentSummaries,
-      strugglingStudents: struggling,
-      subjects: allSubjects,
-    });
-  } catch (error) {
-    handleError(res, error, 'Unable to load teacher overview.');
-  }
+  res.json({
+    stats: {
+      totalStudents: students.length,
+      totalClasses: store.classes.length,
+      classAverage,
+      strugglingCount: struggling.length,
+    },
+    classes: enrichedClasses,
+    students: studentSummaries,
+    strugglingStudents: struggling,
+    subjects: store.subjects,
+  });
 });
 
 const createClassSchema = z.object({
@@ -1379,20 +1125,21 @@ const createClassSchema = z.object({
   description: z.string().trim().max(300).default(''),
 });
 
-app.post('/api/teacher/classes', requireAuth, requireRole('teacher', 'admin'), syncDbUser, async (req: AuthRequest, res) => {
+app.post('/api/teacher/classes', requireAuth, requireRole('teacher', 'admin'), (req, res) => {
   try {
     const data = createClassSchema.parse(req.body);
-    const joinCode = `ST-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-    const [created] = await db
-      .insert(teacherClasses)
-      .values({
-        name: data.name,
-        subjectId: data.subjectId,
-        teacherUserId: req.dbUser!.id,
-        joinCode,
-        description: data.description,
-      })
-      .returning();
+    const store = getMemoryStore();
+    const user = getActiveUser();
+    const created = {
+      id: nextId(store, 'classes'),
+      name: data.name,
+      subjectId: data.subjectId,
+      teacherUserId: user.id,
+      joinCode: `ST-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+      description: data.description,
+      createdAt: new Date(),
+    };
+    store.classes.push(created);
     res.status(201).json({ class: created });
   } catch (error) {
     handleError(res, error, 'Failed to create class.');
@@ -1418,27 +1165,32 @@ const createAssessmentSchema = z.object({
     .max(20),
 });
 
-app.post('/api/teacher/assessments', requireAuth, requireRole('teacher', 'admin'), syncDbUser, async (req: AuthRequest, res) => {
+app.post('/api/teacher/assessments', requireAuth, requireRole('teacher', 'admin'), (req, res) => {
   try {
     const data = createAssessmentSchema.parse(req.body);
-    const [created] = await db
-      .insert(assessments)
-      .values({
-        title: data.title,
-        description: data.description,
-        subjectId: data.subjectId,
-        difficulty: data.difficulty,
-        durationMinutes: data.durationMinutes,
-        totalQuestions: data.questions.length,
-        createdByUserId: req.dbUser!.id,
-        isAiGenerated: false,
-      })
-      .returning();
+    const store = getMemoryStore();
+    const user = getActiveUser();
+    const created = {
+      id: nextId(store, 'assessments'),
+      title: data.title,
+      description: data.description,
+      subjectId: data.subjectId,
+      topicId: null,
+      difficulty: data.difficulty,
+      durationMinutes: data.durationMinutes,
+      totalQuestions: data.questions.length,
+      createdByUserId: user.id,
+      isAiGenerated: false,
+      createdAt: new Date(),
+    };
+    store.assessments.push(created);
 
     for (let i = 0; i < data.questions.length; i++) {
       const q = data.questions[i];
-      await db.insert(questions).values({
+      store.questions.push({
+        id: nextId(store, 'questions'),
         assessmentId: created.id,
+        topicId: null,
         questionText: q.questionText,
         options: q.options,
         correctIndex: q.correctIndex,
@@ -1455,48 +1207,36 @@ app.post('/api/teacher/assessments', requireAuth, requireRole('teacher', 'admin'
 });
 
 // ---------------------------------------------------------------------------
-// Admin Dashboard
+// Admin Console
 // ---------------------------------------------------------------------------
 
-app.get('/api/admin/overview', requireAuth, requireRole('admin'), safeEnsureSeed, async (_req, res) => {
-  try {
-    const allUsers = await db.select().from(users).orderBy(desc(users.createdAt));
-    const allSubjects = await db.select().from(subjects).orderBy(subjects.id);
-    const allAssessments = await db.select().from(assessments).orderBy(desc(assessments.createdAt));
-    const allAttempts = await db.select().from(assessmentAttempts);
-    const inquiries = await db
-      .select()
-      .from(contactInquiries)
-      .orderBy(desc(contactInquiries.createdAt))
-      .limit(20);
-
-    const [{ value: materialCount }] = await db.select({ value: count() }).from(studyMaterials);
-
-    res.json({
-      stats: {
-        totalUsers: allUsers.length,
-        students: allUsers.filter((u) => u.role === 'student').length,
-        teachers: allUsers.filter((u) => u.role === 'teacher').length,
-        admins: allUsers.filter((u) => u.role === 'admin').length,
-        subjects: allSubjects.length,
-        assessments: allAssessments.length,
-        attempts: allAttempts.length,
-        materials: materialCount,
-      },
-      users: allUsers.map(sanitizeUser),
-      subjects: allSubjects,
-      assessments: allAssessments.map((a) => ({
+app.get('/api/admin/overview', requireAuth, requireRole('admin'), (_req, res) => {
+  const store = getMemoryStore();
+  res.json({
+    stats: {
+      totalUsers: store.users.length,
+      students: store.users.filter((u) => u.role === 'student').length,
+      teachers: store.users.filter((u) => u.role === 'teacher').length,
+      admins: store.users.filter((u) => u.role === 'admin').length,
+      subjects: store.subjects.length,
+      assessments: store.assessments.length,
+      attempts: store.attempts.length,
+      materials: store.materials.length,
+    },
+    users: store.users,
+    subjects: store.subjects,
+    assessments: store.assessments
+      .slice()
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+      .map((a) => ({
         ...a,
-        subjectName: allSubjects.find((s) => s.id === a.subjectId)?.name ?? 'General',
+        subjectName: store.subjects.find((s) => s.id === a.subjectId)?.name ?? 'General',
       })),
-      inquiries,
-    });
-  } catch (error) {
-    handleError(res, error, 'Unable to load admin overview.');
-  }
+    inquiries: store.inquiries.slice(0, 20),
+  });
 });
 
-app.patch('/api/admin/users/:id/role', requireAuth, requireRole('admin'), async (req: AuthRequest, res) => {
+app.patch('/api/admin/users/:id/role', requireAuth, requireRole('admin'), (req, res) => {
   try {
     const id = parseIntId(String(req.params['id'] ?? ''));
     if (!id) {
@@ -1504,16 +1244,14 @@ app.patch('/api/admin/users/:id/role', requireAuth, requireRole('admin'), async 
       return;
     }
     const { role } = z.object({ role: z.enum(['student', 'teacher', 'admin']) }).parse(req.body);
-    const [updated] = await db
-      .update(users)
-      .set({ role, updatedAt: new Date() })
-      .where(eq(users.id, id))
-      .returning();
-    if (!updated) {
+    const user = getMemoryStore().users.find((u) => u.id === id);
+    if (!user) {
       res.status(404).json({ error: 'User not found.' });
       return;
     }
-    res.json({ user: sanitizeUser(updated) });
+    user.role = role;
+    user.updatedAt = new Date();
+    res.json({ user });
   } catch (error) {
     handleError(res, error, 'Failed to update user role.');
   }
@@ -1526,53 +1264,55 @@ const createSubjectSchema = z.object({
   description: z.string().trim().min(10).max(400),
 });
 
-app.post('/api/admin/subjects', requireAuth, requireRole('admin'), async (req, res) => {
+app.post('/api/admin/subjects', requireAuth, requireRole('admin'), (req, res) => {
   try {
     const data = createSubjectSchema.parse(req.body);
-    const slug = `${data.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}-${Date.now().toString(36).slice(-4)}`;
-    const [created] = await db
-      .insert(subjects)
-      .values({
-        slug,
-        name: data.name,
-        category: data.category,
-        difficulty: data.difficulty,
-        description: data.description,
-        accentHex: '#00E5FF',
-      })
-      .returning();
+    const store = getMemoryStore();
+    const slug = `${data.name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')}-${Date.now().toString(36).slice(-4)}`;
+    const created = {
+      id: nextId(store, 'subjects'),
+      slug,
+      name: data.name,
+      category: data.category,
+      difficulty: data.difficulty,
+      description: data.description,
+      imageUrl: '',
+      accentHex: '#00E5FF',
+      createdAt: new Date(),
+    };
+    store.subjects.push(created);
     res.status(201).json({ subject: created });
   } catch (error) {
     handleError(res, error, 'Failed to create subject.');
   }
 });
 
-app.delete('/api/admin/subjects/:id', requireAuth, requireRole('admin'), async (req, res) => {
-  try {
-    const id = parseIntId(String(req.params['id'] ?? ''));
-    if (!id) {
-      res.status(400).json({ error: 'Invalid subject ID.' });
-      return;
-    }
-    await db.delete(subjects).where(eq(subjects.id, id));
-    res.json({ ok: true });
-  } catch (error) {
-    handleError(res, error, 'Failed to delete subject.');
+app.delete('/api/admin/subjects/:id', requireAuth, requireRole('admin'), (req, res) => {
+  const id = parseIntId(String(req.params['id'] ?? ''));
+  if (!id) {
+    res.status(400).json({ error: 'Invalid subject ID.' });
+    return;
   }
+  const store = getMemoryStore();
+  store.subjects = store.subjects.filter((s) => s.id !== id);
+  store.topics = store.topics.filter((t) => t.subjectId !== id);
+  store.courses = store.courses.filter((c) => c.subjectId !== id);
+  res.json({ ok: true });
 });
 
-app.delete('/api/admin/assessments/:id', requireAuth, requireRole('admin'), async (req, res) => {
-  try {
-    const id = parseIntId(String(req.params['id'] ?? ''));
-    if (!id) {
-      res.status(400).json({ error: 'Invalid assessment ID.' });
-      return;
-    }
-    await db.delete(assessments).where(eq(assessments.id, id));
-    res.json({ ok: true });
-  } catch (error) {
-    handleError(res, error, 'Failed to delete assessment.');
+app.delete('/api/admin/assessments/:id', requireAuth, requireRole('admin'), (req, res) => {
+  const id = parseIntId(String(req.params['id'] ?? ''));
+  if (!id) {
+    res.status(400).json({ error: 'Invalid assessment ID.' });
+    return;
   }
+  const store = getMemoryStore();
+  store.assessments = store.assessments.filter((a) => a.id !== id);
+  store.questions = store.questions.filter((q) => q.assessmentId !== id);
+  res.json({ ok: true });
 });
 
 app.all('/api/*', (_req, res) => {
