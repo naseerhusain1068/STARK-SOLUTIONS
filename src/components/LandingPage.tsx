@@ -27,9 +27,7 @@ interface CatalogSubject {
 
 interface LandingPageProps {
   onAuthenticate: () => Promise<void>;
-  onRetrySync?: () => void;
-  onRedirectAuthenticate?: () => Promise<void>;
-  onResetSession?: () => void;
+  onOpenAccountLogin: () => void;
   authError: string | null;
   authBusy: boolean;
 }
@@ -39,9 +37,7 @@ const LAB_IMAGE = '/src/assets/images/stark_neural_lab_1797962451488.jpg';
 
 export function LandingPage({
   onAuthenticate,
-  onRetrySync,
-  onRedirectAuthenticate,
-  onResetSession,
+  onOpenAccountLogin,
   authError,
   authBusy,
 }: LandingPageProps) {
@@ -125,11 +121,11 @@ export function LandingPage({
 
           <div className="hidden md:flex items-center gap-4 shrink-0">
             <button
-              onClick={onAuthenticate}
+              onClick={onOpenAccountLogin}
               disabled={authBusy}
               className="px-5 py-2 rounded-lg text-sm font-semibold bg-[#00E5FF] text-[#050B16] hover:bg-[#3CEBFF] transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 cursor-pointer"
             >
-              {authBusy ? 'Signing in...' : 'Get Started'}
+              {authBusy ? 'Entering...' : 'Get Started'}
             </button>
           </div>
 
@@ -189,39 +185,8 @@ export function LandingPage({
               </p>
 
               {authError && (
-                <div className="p-4 rounded-lg border border-red-400/40 bg-red-500/10 text-sm text-red-200 space-y-3">
-                  <p>{authError}</p>
-                  <div className="flex flex-wrap items-center gap-3 text-xs">
-                    {onRetrySync && (
-                      <button
-                        type="button"
-                        onClick={onRetrySync}
-                        disabled={authBusy}
-                        className="px-3 py-1.5 rounded-md bg-red-400/20 border border-red-300/40 text-red-100 hover:bg-red-400/30 cursor-pointer disabled:opacity-50"
-                      >
-                        Retry Sync
-                      </button>
-                    )}
-                    {onRedirectAuthenticate && authError.toLowerCase().includes('popup') && (
-                      <button
-                        type="button"
-                        onClick={() => void onRedirectAuthenticate()}
-                        disabled={authBusy}
-                        className="px-3 py-1.5 rounded-md bg-[#00E5FF]/20 border border-[#00E5FF]/40 text-[#F5FAFF] hover:bg-[#00E5FF]/30 cursor-pointer disabled:opacity-50"
-                      >
-                        Use Redirect Sign-In
-                      </button>
-                    )}
-                    {onResetSession && (
-                      <button
-                        type="button"
-                        onClick={onResetSession}
-                        className="px-3 py-1.5 rounded-md text-[#8FA9C4] hover:text-[#F5FAFF] cursor-pointer"
-                      >
-                        Sign Out
-                      </button>
-                    )}
-                  </div>
+                <div className="p-3.5 rounded-lg border border-red-400/40 bg-red-500/10 text-sm text-red-200">
+                  {authError}
                 </div>
               )}
 
@@ -231,15 +196,17 @@ export function LandingPage({
                   disabled={authBusy}
                   className="inline-flex items-center gap-2.5 px-6 py-3 rounded-lg bg-[#00E5FF] text-[#050B16] font-semibold text-sm hover:bg-[#40ECFF] transition-colors shadow-[0_0_28px_rgba(0,229,255,0.28)] cursor-pointer disabled:opacity-60 whitespace-nowrap"
                 >
-                  {authBusy ? 'Connecting...' : 'Open StudyAI Workspace'}
+                  {authBusy ? 'Opening...' : 'Open StudyAI Workspace'}
                   <ArrowRight size={17} />
                 </button>
-                <a
-                  href="#features"
-                  className="inline-flex items-center gap-2 px-6 py-3 rounded-lg border border-[#00E5FF]/35 text-[#F5FAFF] text-sm font-medium hover:border-[#00E5FF] hover:bg-[#00E5FF]/10 transition-colors whitespace-nowrap"
+                <button
+                  type="button"
+                  onClick={onOpenAccountLogin}
+                  disabled={authBusy}
+                  className="inline-flex items-center gap-2 px-6 py-3 rounded-lg border border-[#00E5FF]/35 text-[#F5FAFF] text-sm font-medium hover:border-[#00E5FF] hover:bg-[#00E5FF]/10 transition-colors cursor-pointer whitespace-nowrap"
                 >
-                  Explore Technology
-                </a>
+                  Account Sign In
+                </button>
               </div>
 
               <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-3 text-xs text-[#8FA9C4]">

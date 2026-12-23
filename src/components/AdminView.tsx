@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Trash2 } from 'lucide-react';
-import { authFetch } from '../lib/firebase.ts';
+import { authFetch } from '../lib/api.ts';
 
 interface AdminOverview {
   stats: {

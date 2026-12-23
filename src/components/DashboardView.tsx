@@ -11,7 +11,7 @@ import {
   TrendingUp,
   X,
 } from 'lucide-react';
-import { authFetch } from '../lib/firebase.ts';
+import { authFetch } from '../lib/api.ts';
 import type { AppView, DashboardPayload, UserProfile } from '../types.ts';
 
 interface DashboardViewProps {

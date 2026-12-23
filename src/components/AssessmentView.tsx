@@ -7,7 +7,7 @@ import {
   XCircle,
   ArrowLeft,
 } from 'lucide-react';
-import { authFetch } from '../lib/firebase.ts';
+import { authFetch } from '../lib/api.ts';
 import type {
   ActiveQuestion,
   AssessmentSummary,

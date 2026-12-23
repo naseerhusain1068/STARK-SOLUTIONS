@@ -23,9 +23,21 @@ import {
   topics,
   tutorMessages,
   users,
+  userSessions,
 } from './src/db/schema.ts';
 import { ensureCurriculumSeeded, recomputeRecommendationsForUser } from './src/db/seed.ts';
-import { requireAuth, requireRole, type AuthRequest } from './src/middleware/auth.ts';
+import {
+  createDatabaseSession,
+  requireAuth,
+  requireRole,
+  type AuthRequest,
+} from './src/middleware/auth.ts';
+import {
+  generateSessionToken,
+  hashPassword,
+  sanitizeUser,
+  verifyPassword,
+} from './src/lib/session-crypto.ts';
 import {
   analyzeDocumentWithAI,
   answerQuestionAboutNotes,
@@ -159,6 +171,164 @@ app.post('/api/contact', async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// Database-Backed Authentication (No External OAuth Popup Required)
+// ---------------------------------------------------------------------------
+
+const INITIAL_ADMIN_EMAIL = (process.env['ADMIN_EMAIL'] ?? 'naseerhusain1068@gmail.com')
+  .trim()
+  .toLowerCase();
+
+const registerSchema = z.object({
+  displayName: z.string().trim().min(2, 'Name must be at least 2 characters.').max(80),
+  email: z.string().trim().email('Please enter a valid email address.').max(180),
+  password: z.string().min(6, 'Password must be at least 6 characters.').max(128),
+  role: z.enum(['student', 'teacher']).default('student'),
+});
+
+const loginSchema = z.object({
+  email: z.string().trim().email('Please enter a valid email address.').max(180),
+  password: z.string().min(1, 'Please enter your password.').max(128),
+});
+
+app.post('/api/auth/register', async (req, res) => {
+  try {
+    const data = registerSchema.parse(req.body);
+    const normalizedEmail = data.email.toLowerCase();
+
+    const existingRows = await db
+      .select()
+      .from(users)
+      .where(eq(users.email, normalizedEmail))
+      .limit(1);
+
+    let account = existingRows[0];
+    if (account) {
+      // Allow a passwordless legacy account (created prior to DB auth) to set its password once
+      if (account.passwordHash) {
+        res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
+        return;
+      }
+      const passwordHash = await hashPassword(data.password);
+      const [claimed] = await db
+        .update(users)
+        .set({
+          displayName: data.displayName || account.displayName,
+          passwordHash,
+          authProvider: 'database',
+          updatedAt: new Date(),
+        })
+        .where(eq(users.id, account.id))
+        .returning();
+      account = claimed;
+    } else {
+      const passwordHash = await hashPassword(data.password);
+      const uid = `db_${crypto.randomUUID()}`;
+      const assignedRole =
+        normalizedEmail === INITIAL_ADMIN_EMAIL ? 'admin' : data.role;
+      const [created] = await db
+        .insert(users)
+        .values({
+          uid,
+          email: normalizedEmail,
+          displayName: data.displayName,
+          passwordHash,
+          authProvider: 'database',
+          role: assignedRole,
+          learningLevel: 'Intermediate',
+          dailyGoalMinutes: 60,
+          streakDays: 1,
+          totalHours: 0,
+        })
+        .returning();
+      account = created;
+    }
+
+    const token = generateSessionToken();
+    await createDatabaseSession(account.id, token);
+    res.status(201).json({ token, user: sanitizeUser(account) });
+  } catch (error) {
+    handleError(res, error, 'Unable to create account.');
+  }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const data = loginSchema.parse(req.body);
+    const normalizedEmail = data.email.toLowerCase();
+
+    const rows = await db
+      .select()
+      .from(users)
+      .where(eq(users.email, normalizedEmail))
+      .limit(1);
+
+    const account = rows[0];
+    if (!account) {
+      res.status(401).json({ error: 'No account found with that email. Please create one first.' });
+      return;
+    }
+
+    if (!account.passwordHash) {
+      res.status(409).json({
+        error: 'This account does not have a password yet. Switch to Create Account with this email to set your password.',
+      });
+      return;
+    }
+
+    const valid = await verifyPassword(data.password, account.passwordHash);
+    if (!valid) {
+      res.status(401).json({ error: 'Incorrect email or password.' });
+      return;
+    }
+
+    const token = generateSessionToken();
+    await createDatabaseSession(account.id, token);
+    res.json({ token, user: sanitizeUser(account) });
+  } catch (error) {
+    handleError(res, error, 'Unable to sign in.');
+  }
+});
+
+app.post('/api/auth/guest', async (_req, res) => {
+  try {
+    const suffix = crypto.randomBytes(3).toString('hex');
+    const uid = `guest_${crypto.randomUUID()}`;
+    const [guestUser] = await db
+      .insert(users)
+      .values({
+        uid,
+        email: `guest-${suffix}@studyai.local`,
+        displayName: `Scholar ${suffix.toUpperCase()}`,
+        passwordHash: null,
+        authProvider: 'guest',
+        role: 'student',
+        learningLevel: 'Intermediate',
+        dailyGoalMinutes: 60,
+        streakDays: 1,
+        totalHours: 0,
+      })
+      .returning();
+
+    const token = generateSessionToken();
+    await createDatabaseSession(guestUser.id, token);
+    res.status(201).json({ token, user: sanitizeUser(guestUser) });
+  } catch (error) {
+    handleError(res, error, 'Unable to open student workspace.');
+  }
+});
+
+app.post('/api/auth/logout', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    if (req.sessionTokenHash) {
+      await db.delete(userSessions).where(eq(userSessions.tokenHash, req.sessionTokenHash));
+    }
+    res.json({ ok: true });
+  } catch (error) {
+    handleError(res, error, 'Failed to sign out.');
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Authenticated profile
 // ---------------------------------------------------------------------------
 
@@ -186,7 +356,7 @@ app.patch('/api/me', requireAuth, async (req: AuthRequest, res) => {
       })
       .where(eq(users.id, user.id))
       .returning();
-    res.json({ user: updated });
+    res.json({ user: sanitizeUser(updated) });
   } catch (error) {
     handleError(res, error, 'Failed to update profile.');
   }
@@ -1396,7 +1566,7 @@ app.get('/api/admin/overview', requireAuth, requireRole('admin'), safeEnsureSeed
         attempts: allAttempts.length,
         materials: materialCount,
       },
-      users: allUsers,
+      users: allUsers.map(sanitizeUser),
       subjects: allSubjects,
       assessments: allAssessments.map((a) => ({
         ...a,
@@ -1426,7 +1596,7 @@ app.patch('/api/admin/users/:id/role', requireAuth, requireRole('admin'), async 
       res.status(404).json({ error: 'User not found.' });
       return;
     }
-    res.json({ user: updated });
+    res.json({ user: sanitizeUser(updated) });
   } catch (error) {
     handleError(res, error, 'Failed to update user role.');
   }

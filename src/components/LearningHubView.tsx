@@ -7,7 +7,7 @@ import {
   Sparkles,
   Upload,
 } from 'lucide-react';
-import { authFetch } from '../lib/firebase.ts';
+import { authFetch } from '../lib/api.ts';
 import type { StudyMaterialItem, SubjectFull, TopicItem } from '../types.ts';
 
 interface LearningHubViewProps {

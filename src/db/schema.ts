@@ -16,6 +16,8 @@ export const users = pgTable('users', {
   uid: text('uid').notNull().unique(),
   email: text('email').notNull(),
   displayName: text('display_name').notNull().default('Learner'),
+  passwordHash: text('password_hash'),
+  authProvider: text('auth_provider').notNull().default('database'), // 'database' | 'firebase' | 'guest'
   role: text('role').notNull().default('student'), // 'student' | 'teacher' | 'admin'
   learningLevel: text('learning_level').notNull().default('Intermediate'),
   dailyGoalMinutes: integer('daily_goal_minutes').notNull().default(60),
@@ -25,6 +27,16 @@ export const users = pgTable('users', {
   avatarUrl: text('avatar_url').notNull().default(''),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const userSessions = pgTable('user_sessions', {
+  id: serial('id').primaryKey(),
+  tokenHash: text('token_hash').notNull().unique(),
+  userId: integer('user_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  expiresAt: timestamp('expires_at').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
 export const subjects = pgTable('subjects', {

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Bar, Line } from 'react-chartjs-2';
-import { authFetch } from '../lib/firebase.ts';
+import { authFetch } from '../lib/api.ts';
 import type { PredictionData } from '../types.ts';
 
 interface AnalyticsPayload {

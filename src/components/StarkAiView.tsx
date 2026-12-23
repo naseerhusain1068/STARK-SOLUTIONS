@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Mic, MicOff, Send, Trash2, Volume2, VolumeX } from 'lucide-react';
-import { authFetch } from '../lib/firebase.ts';
+import { authFetch } from '../lib/api.ts';
 import { HoloCore } from './HoloCore.tsx';
 import type { TutorMessageItem } from '../types.ts';
 
