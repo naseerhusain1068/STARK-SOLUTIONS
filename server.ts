@@ -32,7 +32,6 @@ import {
   updateWorkspaceUser,
   type AuthRequest,
 } from './src/middleware/auth.ts';
-import { sanitizeUser } from './src/lib/session-crypto.ts';
 import {
   analyzeDocumentWithAI,
   answerQuestionAboutNotes,
@@ -46,6 +45,13 @@ import {
   determineAdaptiveDifficulty,
 } from './src/lib/ml.ts';
 import { checkSupabaseConnectivity } from './src/lib/supabase-server.ts';
+
+function sanitizeUser<T extends { passwordHash?: string | null }>(
+  user: T,
+): Omit<T, 'passwordHash'> {
+  const { passwordHash: _omit, ...safe } = user;
+  return safe;
+}
 
 const app = express();
 const PORT = Number(process.env['PORT'] ?? 3000);
