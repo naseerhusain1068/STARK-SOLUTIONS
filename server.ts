@@ -190,7 +190,19 @@ const loginSchema = z.object({
   password: z.string().min(1, 'Please enter your password.').max(128),
 });
 
+function ensureDbConfigured(res: Response): boolean {
+  if (!process.env['SQL_HOST'] || !process.env['SQL_DB_NAME']) {
+    res.status(503).json({
+      error:
+        'Database is not configured on this server. Set SQL_HOST, SQL_USER, SQL_PASSWORD, and SQL_DB_NAME (plus SQL_PORT and SQL_SSL=require for Supabase) in your hosting environment variables.',
+    });
+    return false;
+  }
+  return true;
+}
+
 app.post('/api/auth/register', async (req, res) => {
+  if (!ensureDbConfigured(res)) return;
   try {
     const data = registerSchema.parse(req.body);
     const normalizedEmail = data.email.toLowerCase();
@@ -252,6 +264,7 @@ app.post('/api/auth/register', async (req, res) => {
 });
 
 app.post('/api/auth/login', async (req, res) => {
+  if (!ensureDbConfigured(res)) return;
   try {
     const data = loginSchema.parse(req.body);
     const normalizedEmail = data.email.toLowerCase();
@@ -290,6 +303,7 @@ app.post('/api/auth/login', async (req, res) => {
 });
 
 app.post('/api/auth/guest', async (_req, res) => {
+  if (!ensureDbConfigured(res)) return;
   try {
     const suffix = crypto.randomBytes(3).toString('hex');
     const uid = `guest_${crypto.randomUUID()}`;
@@ -1658,6 +1672,23 @@ app.delete('/api/admin/assessments/:id', requireAuth, requireRole('admin'), asyn
   }
 });
 
+app.all('/api/*', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  if (req.path.startsWith('/api/')) {
+    console.error('[API MIDDLEWARE ERROR]', err);
+    res.status(400).json({ error: err.message || 'Invalid API request.' });
+    return;
+  }
+  next(err);
+});
+
 // ---------------------------------------------------------------------------
 // Frontend Serving (Vite dev middleware or production dist)
 // ---------------------------------------------------------------------------
@@ -1689,7 +1720,11 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+if (!process.env['VERCEL']) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}
+
+export default app;

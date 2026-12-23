@@ -44,7 +44,17 @@ export function AuthModal({
       });
       const json = await safeParseJson<{ token?: string; user?: UserProfile; error?: string }>(res);
       if (!res.ok || !json?.token || !json?.user) {
-        throw new Error(json?.error || 'Could not authenticate. Please check your details.');
+        if (!json && (res.status === 404 || res.status === 405)) {
+          throw new Error(
+            'The backend API (/api) is not running on this deployment. Redeploy with the server function enabled (vercel.json + api/index.ts) or use the AI Studio full-stack deployment.',
+          );
+        }
+        if (!json && res.status >= 500) {
+          throw new Error(
+            `Authentication server returned an error (HTTP ${res.status}). Check your server logs and database environment variables.`,
+          );
+        }
+        throw new Error(json?.error || `Authentication failed (HTTP ${res.status}).`);
       }
 
       setSessionToken(json.token);
@@ -64,7 +74,17 @@ export function AuthModal({
       const res = await fetch('/api/auth/guest', { method: 'POST' });
       const json = await safeParseJson<{ token?: string; user?: UserProfile; error?: string }>(res);
       if (!res.ok || !json?.token || !json?.user) {
-        throw new Error(json?.error || 'Could not open workspace.');
+        if (!json && (res.status === 404 || res.status === 405)) {
+          throw new Error(
+            'The backend API (/api) is not running on this deployment. Redeploy with the server function enabled (vercel.json + api/index.ts) or use the AI Studio full-stack deployment.',
+          );
+        }
+        if (!json && res.status >= 500) {
+          throw new Error(
+            `Authentication server returned an error (HTTP ${res.status}). Check your server logs and database environment variables.`,
+          );
+        }
+        throw new Error(json?.error || `Could not open workspace (HTTP ${res.status}).`);
       }
       setSessionToken(json.token);
       onAuthenticated(json.user);
