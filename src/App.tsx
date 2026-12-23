@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Chart as ChartJS,
   CategoryScale,
@@ -15,17 +15,16 @@ import {
   BookOpen,
   Bot,
   ClipboardCheck,
+  Home,
   LayoutDashboard,
-  LogOut,
   Menu,
   Shield,
   Users,
   X,
 } from 'lucide-react';
-import { authFetch, safeParseJson, setSessionToken } from './lib/api.ts';
+import { authFetch, safeParseJson } from './lib/api.ts';
 import { ParticleField } from './components/HoloCore.tsx';
 import { LandingPage } from './components/LandingPage.tsx';
-import { AuthModal } from './components/AuthModal.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
 import { StarkAiView } from './components/StarkAiView.tsx';
 import { AssessmentView } from './components/AssessmentView.tsx';
@@ -46,89 +45,51 @@ ChartJS.register(
   Legend,
 );
 
+const DEFAULT_PROFILE: UserProfile = {
+  id: 1,
+  uid: 'workspace_default',
+  email: 'naseerhusain1068@gmail.com',
+  displayName: 'Naseer Husain',
+  role: 'admin',
+  learningLevel: 'Intermediate',
+  dailyGoalMinutes: 60,
+  streakDays: 1,
+  totalHours: 0,
+  bio: '',
+  avatarUrl: '',
+};
+
 export default function App() {
-  const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
-  const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [authBusy, setAuthBusy] = useState(false);
-  const [authError, setAuthError] = useState<string | null>(null);
+  const [enteredWorkspace, setEnteredWorkspace] = useState(false);
+  const [userProfile, setUserProfile] = useState<UserProfile>(DEFAULT_PROFILE);
   const [activeView, setActiveView] = useState<AppView>('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [preselectAssessmentId, setPreselectAssessmentId] = useState<number | null>(null);
 
-  const handleInstantEnter = async () => {
-    setAuthBusy(true);
-    setAuthError(null);
-    try {
-      const res = await fetch('/api/auth/guest', { method: 'POST' });
-      const json = await safeParseJson<{ token?: string; user?: UserProfile; error?: string }>(res);
-      if (!res.ok || !json?.token || !json?.user) {
-        if (!json && (res.status === 404 || res.status === 405)) {
-          throw new Error(
-            'The backend API (/api) is not running on this deployment. Redeploy with the server function enabled (vercel.json + api/index.ts) or use the AI Studio full-stack deployment.',
-          );
-        }
-        if (!json && res.status >= 500) {
-          throw new Error(
-            `Workspace server returned an error (HTTP ${res.status}). Check your server logs and database environment variables.`,
-          );
-        }
-        throw new Error(json?.error || `Could not start workspace session (HTTP ${res.status}).`);
-      }
-      setSessionToken(json.token);
-      setUserProfile(json.user);
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Unable to enter workspace.');
-    } finally {
-      setAuthBusy(false);
-    }
-  };
+  useEffect(() => {
+    if (!enteredWorkspace) return;
+    authFetch('/api/me')
+      .then((res) => (res.ok ? safeParseJson<{ user?: UserProfile }>(res) : null))
+      .then((data) => {
+        if (data?.user) setUserProfile(data.user);
+      })
+      .catch(() => {
+        // Keep default workspace profile when offline or API unavailable
+      });
+  }, [enteredWorkspace]);
 
-  const handleSignOut = async () => {
-    try {
-      await authFetch('/api/auth/logout', { method: 'POST' });
-    } catch {
-      // Clear local session regardless of network state
-    }
-    setSessionToken(null);
-    setUserProfile(null);
-    setAuthError(null);
-    setActiveView('dashboard');
-  };
-
-  if (!userProfile) {
-    return (
-      <>
-        <LandingPage
-          onAuthenticate={handleInstantEnter}
-          onOpenAccountLogin={() => setAuthModalOpen(true)}
-          authError={authError}
-          authBusy={authBusy}
-        />
-        <AuthModal
-          open={authModalOpen}
-          onClose={() => setAuthModalOpen(false)}
-          onAuthenticated={(user) => {
-            setUserProfile(user);
-            setAuthError(null);
-          }}
-        />
-      </>
-    );
+  if (!enteredWorkspace) {
+    return <LandingPage onEnterWorkspace={() => setEnteredWorkspace(true)} />;
   }
 
-  const navItems: Array<{ id: AppView; label: string; icon: typeof LayoutDashboard; show: boolean }> = [
-    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, show: true },
-    { id: 'tutor', label: 'STARK AI Tutor', icon: Bot, show: true },
-    { id: 'assessments', label: 'Assessments', icon: ClipboardCheck, show: true },
-    { id: 'analytics', label: 'Analytics', icon: BarChart3, show: true },
-    { id: 'hub', label: 'Learning Hub', icon: BookOpen, show: true },
-    {
-      id: 'teacher',
-      label: 'Teacher Desk',
-      icon: Users,
-      show: userProfile.role === 'teacher' || userProfile.role === 'admin',
-    },
-    { id: 'admin', label: 'Admin Console', icon: Shield, show: userProfile.role === 'admin' },
+  const navItems: Array<{ id: AppView; label: string; icon: typeof LayoutDashboard }> = [
+    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+    { id: 'tutor', label: 'STARK AI Tutor', icon: Bot },
+    { id: 'assessments', label: 'Assessments', icon: ClipboardCheck },
+    { id: 'analytics', label: 'Analytics', icon: BarChart3 },
+    { id: 'hub', label: 'Learning Hub', icon: BookOpen },
+    { id: 'teacher', label: 'Teacher Desk', icon: Users },
+    { id: 'admin', label: 'Admin Console', icon: Shield },
   ];
 
   const currentLabel = navItems.find((n) => n.id === activeView)?.label ?? 'Dashboard';
@@ -169,29 +130,27 @@ export default function App() {
           </div>
 
           <nav className="space-y-1">
-            {navItems
-              .filter((item) => item.show)
-              .map((item) => {
-                const Icon = item.icon;
-                const active = activeView === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    onClick={() => {
-                      setActiveView(item.id);
-                      setSidebarOpen(false);
-                    }}
-                    className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                      active
-                        ? 'bg-[#00E5FF]/14 text-[#00E5FF] border border-[#00E5FF]/30'
-                        : 'text-[#8FA9C4] hover:text-[#F5FAFF] hover:bg-[#00E5FF]/6 border border-transparent'
-                    }`}
-                  >
-                    <Icon size={17} />
-                    <span>{item.label}</span>
-                  </button>
-                );
-              })}
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = activeView === item.id;
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => {
+                    setActiveView(item.id);
+                    setSidebarOpen(false);
+                  }}
+                  className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    active
+                      ? 'bg-[#00E5FF]/14 text-[#00E5FF] border border-[#00E5FF]/30'
+                      : 'text-[#8FA9C4] hover:text-[#F5FAFF] hover:bg-[#00E5FF]/6 border border-transparent'
+                  }`}
+                >
+                  <Icon size={17} />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
           </nav>
         </div>
 
@@ -218,11 +177,14 @@ export default function App() {
           </div>
 
           <button
-            onClick={() => void handleSignOut()}
+            onClick={() => {
+              setEnteredWorkspace(false);
+              setActiveView('dashboard');
+            }}
             className="w-full flex items-center justify-center gap-2 py-2 rounded-lg border border-[#8FA9C4]/20 text-xs text-[#8FA9C4] hover:text-[#F5FAFF] hover:border-[#00E5FF]/35 transition-colors cursor-pointer"
           >
-            <LogOut size={14} />
-            Sign Out
+            <Home size={14} />
+            Back to Home
           </button>
         </div>
       </aside>

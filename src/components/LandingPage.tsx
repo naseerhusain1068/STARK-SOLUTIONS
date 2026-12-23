@@ -26,21 +26,13 @@ interface CatalogSubject {
 }
 
 interface LandingPageProps {
-  onAuthenticate: () => Promise<void>;
-  onOpenAccountLogin: () => void;
-  authError: string | null;
-  authBusy: boolean;
+  onEnterWorkspace: () => void;
 }
 
 const HERO_IMAGE = '/src/assets/images/stark_ai_core_hero_1797962451930.jpg';
 const LAB_IMAGE = '/src/assets/images/stark_neural_lab_1797962451488.jpg';
 
-export function LandingPage({
-  onAuthenticate,
-  onOpenAccountLogin,
-  authError,
-  authBusy,
-}: LandingPageProps) {
+export function LandingPage({ onEnterWorkspace }: LandingPageProps) {
   const [subjects, setSubjects] = useState<CatalogSubject[]>([]);
   const [stats, setStats] = useState({ subjects: 6, topics: 15, courses: 6, assessments: 6 });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -121,11 +113,10 @@ export function LandingPage({
 
           <div className="hidden md:flex items-center gap-4 shrink-0">
             <button
-              onClick={onOpenAccountLogin}
-              disabled={authBusy}
-              className="px-5 py-2 rounded-lg text-sm font-semibold bg-[#00E5FF] text-[#050B16] hover:bg-[#3CEBFF] transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 cursor-pointer"
+              onClick={onEnterWorkspace}
+              className="px-5 py-2 rounded-lg text-sm font-semibold bg-[#00E5FF] text-[#050B16] hover:bg-[#3CEBFF] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              {authBusy ? 'Entering...' : 'Get Started'}
+              Get Started
             </button>
           </div>
 
@@ -153,12 +144,11 @@ export function LandingPage({
             <button
               onClick={() => {
                 setMobileMenuOpen(false);
-                void onAuthenticate();
+                onEnterWorkspace();
               }}
-              disabled={authBusy}
-              className="w-full py-2.5 rounded-lg bg-[#00E5FF] text-[#050B16] font-semibold text-sm"
+              className="w-full py-2.5 rounded-lg bg-[#00E5FF] text-[#050B16] font-semibold text-sm cursor-pointer"
             >
-              {authBusy ? 'Signing in...' : 'Get Started'}
+              Get Started
             </button>
           </div>
         )}
@@ -184,29 +174,20 @@ export function LandingPage({
                 Experience personalized education powered by artificial intelligence. Analyze academic performance in real time, adapt exam difficulty automatically, and learn faster with your personal voice-enabled tutor.
               </p>
 
-              {authError && (
-                <div className="p-3.5 rounded-lg border border-red-400/40 bg-red-500/10 text-sm text-red-200">
-                  {authError}
-                </div>
-              )}
-
               <div className="flex flex-wrap items-center gap-4 pt-2">
                 <button
-                  onClick={onAuthenticate}
-                  disabled={authBusy}
-                  className="inline-flex items-center gap-2.5 px-6 py-3 rounded-lg bg-[#00E5FF] text-[#050B16] font-semibold text-sm hover:bg-[#40ECFF] transition-colors shadow-[0_0_28px_rgba(0,229,255,0.28)] cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                  onClick={onEnterWorkspace}
+                  className="inline-flex items-center gap-2.5 px-6 py-3 rounded-lg bg-[#00E5FF] text-[#050B16] font-semibold text-sm hover:bg-[#40ECFF] transition-colors shadow-[0_0_28px_rgba(0,229,255,0.28)] cursor-pointer whitespace-nowrap"
                 >
-                  {authBusy ? 'Opening...' : 'Open StudyAI Workspace'}
+                  Open StudyAI Workspace
                   <ArrowRight size={17} />
                 </button>
-                <button
-                  type="button"
-                  onClick={onOpenAccountLogin}
-                  disabled={authBusy}
+                <a
+                  href="#features"
                   className="inline-flex items-center gap-2 px-6 py-3 rounded-lg border border-[#00E5FF]/35 text-[#F5FAFF] text-sm font-medium hover:border-[#00E5FF] hover:bg-[#00E5FF]/10 transition-colors cursor-pointer whitespace-nowrap"
                 >
-                  Account Sign In
-                </button>
+                  Explore Technology
+                </a>
               </div>
 
               <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-3 text-xs text-[#8FA9C4]">
@@ -391,11 +372,10 @@ export function LandingPage({
               </h2>
             </div>
             <button
-              onClick={onAuthenticate}
-              disabled={authBusy}
+              onClick={onEnterWorkspace}
               className="inline-flex items-center gap-2 text-sm font-semibold text-[#00E5FF] hover:text-[#5EF0FF] cursor-pointer whitespace-nowrap"
             >
-              Sign in to enter Learning Hub
+              Enter Learning Hub
               <ChevronRight size={16} />
             </button>
           </div>
@@ -404,11 +384,11 @@ export function LandingPage({
             {subjects.map((subj) => (
               <div
                 key={subj.id}
-                onClick={onAuthenticate}
+                onClick={onEnterWorkspace}
                 role="button"
                 tabIndex={0}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') void onAuthenticate();
+                  if (e.key === 'Enter' || e.key === ' ') onEnterWorkspace();
                 }}
                 className="glass-panel glass-panel-hover rounded-xl p-6 flex flex-col justify-between cursor-pointer text-left"
               >

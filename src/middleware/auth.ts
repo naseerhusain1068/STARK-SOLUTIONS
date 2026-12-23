@@ -1,82 +1,75 @@
 import type { Request, Response, NextFunction } from 'express';
-import { and, eq, gt } from 'drizzle-orm';
-import { db } from '../db/index.ts';
-import { users, userSessions } from '../db/schema.ts';
-import { hashSessionToken, sanitizeUser } from '../lib/session-crypto.ts';
 
-export type SafeUserRecord = Omit<typeof users.$inferSelect, 'passwordHash'>;
+export interface SafeUserRecord {
+  id: number;
+  uid: string;
+  email: string;
+  displayName: string;
+  authProvider: string;
+  role: 'student' | 'teacher' | 'admin';
+  learningLevel: string;
+  dailyGoalMinutes: number;
+  streakDays: number;
+  totalHours: number;
+  bio: string;
+  avatarUrl: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
 
 export interface AuthRequest extends Request {
   dbUser?: SafeUserRecord;
-  sessionTokenHash?: string;
 }
 
-export const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
-
-export async function createDatabaseSession(userId: number, rawToken: string): Promise<Date> {
-  const tokenHash = hashSessionToken(rawToken);
-  const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
-  await db.insert(userSessions).values({
-    tokenHash,
-    userId,
-    expiresAt,
-  });
-  return expiresAt;
+declare global {
+  var _starkWorkspaceUser: SafeUserRecord | undefined;
 }
 
-export const requireAuth = async (
+export function getWorkspaceUser(): SafeUserRecord {
+  if (!globalThis._starkWorkspaceUser) {
+    const now = new Date();
+    globalThis._starkWorkspaceUser = {
+      id: 1,
+      uid: 'workspace_default',
+      email: (process.env['ADMIN_EMAIL'] ?? 'naseerhusain1068@gmail.com').trim().toLowerCase(),
+      displayName: 'Naseer Husain',
+      authProvider: 'open',
+      role: 'admin',
+      learningLevel: 'Intermediate',
+      dailyGoalMinutes: 60,
+      streakDays: 1,
+      totalHours: 0,
+      bio: '',
+      avatarUrl: '',
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+  return globalThis._starkWorkspaceUser;
+}
+
+export function updateWorkspaceUser(
+  patch: Partial<Pick<SafeUserRecord, 'displayName' | 'bio' | 'dailyGoalMinutes'>>,
+): SafeUserRecord {
+  const user = getWorkspaceUser();
+  if (patch.displayName !== undefined) user.displayName = patch.displayName;
+  if (patch.bio !== undefined) user.bio = patch.bio;
+  if (patch.dailyGoalMinutes !== undefined) user.dailyGoalMinutes = patch.dailyGoalMinutes;
+  user.updatedAt = new Date();
+  return user;
+}
+
+export const requireAuth = (
   req: AuthRequest,
-  res: Response,
+  _res: Response,
   next: NextFunction,
-): Promise<void> => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !/^bearer\s+/i.test(authHeader)) {
-    res.status(401).json({ error: 'Please sign in or open the workspace to continue.' });
-    return;
-  }
-
-  const token = authHeader.replace(/^bearer\s+/i, '').trim();
-  if (!token) {
-    res.status(401).json({ error: 'Session token is missing.' });
-    return;
-  }
-
-  const tokenHash = hashSessionToken(token);
-  try {
-    const rows = await db
-      .select({
-        user: users,
-        session: userSessions,
-      })
-      .from(userSessions)
-      .innerJoin(users, eq(userSessions.userId, users.id))
-      .where(and(eq(userSessions.tokenHash, tokenHash), gt(userSessions.expiresAt, new Date())))
-      .limit(1);
-
-    if (rows.length === 0) {
-      res.status(401).json({ error: 'Your session expired. Please sign in again.' });
-      return;
-    }
-
-    req.sessionTokenHash = tokenHash;
-    req.dbUser = sanitizeUser(rows[0].user);
-    next();
-  } catch (error) {
-    console.error('Database session verification failed:', error);
-    res.status(503).json({ error: 'Account service is temporarily initializing. Please retry.' });
-  }
+): void => {
+  req.dbUser = { ...getWorkspaceUser() };
+  next();
 };
 
-export const requireRole = (...allowedRoles: string[]) => {
-  return (req: AuthRequest, res: Response, next: NextFunction): void => {
-    if (!req.dbUser) {
-      res.status(401).json({ error: 'Authentication required.' });
-      return;
-    }
-    if (!allowedRoles.includes(req.dbUser.role)) {
-      res.status(403).json({ error: 'You do not have permission to access this resource.' });
-      return;
-    }
+export const requireRole = (..._allowedRoles: string[]) => {
+  return (_req: AuthRequest, _res: Response, next: NextFunction): void => {
     next();
   };
 };

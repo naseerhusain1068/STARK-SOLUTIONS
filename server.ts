@@ -23,21 +23,16 @@ import {
   topics,
   tutorMessages,
   users,
-  userSessions,
 } from './src/db/schema.ts';
 import { ensureCurriculumSeeded, recomputeRecommendationsForUser } from './src/db/seed.ts';
 import {
-  createDatabaseSession,
+  getWorkspaceUser,
   requireAuth,
   requireRole,
+  updateWorkspaceUser,
   type AuthRequest,
 } from './src/middleware/auth.ts';
-import {
-  generateSessionToken,
-  hashPassword,
-  sanitizeUser,
-  verifyPassword,
-} from './src/lib/session-crypto.ts';
+import { sanitizeUser } from './src/lib/session-crypto.ts';
 import {
   analyzeDocumentWithAI,
   answerQuestionAboutNotes,
@@ -76,10 +71,72 @@ const upload = multer({
   },
 });
 
+function isDbConfigured(): boolean {
+  return Boolean(process.env['SQL_HOST'] && process.env['SQL_DB_NAME']);
+}
+
+async function syncDbUserRecord(req: AuthRequest): Promise<void> {
+  if (!req.dbUser || !isDbConfigured()) return;
+  try {
+    const [existing] = await db
+      .select()
+      .from(users)
+      .where(eq(users.email, req.dbUser.email))
+      .limit(1);
+    if (existing) {
+      req.dbUser = {
+        ...req.dbUser,
+        id: existing.id,
+        uid: existing.uid,
+        role: (existing.role as 'student' | 'teacher' | 'admin') || req.dbUser.role,
+        learningLevel: existing.learningLevel,
+        dailyGoalMinutes: existing.dailyGoalMinutes,
+        streakDays: existing.streakDays,
+        totalHours: existing.totalHours,
+        bio: existing.bio,
+        avatarUrl: existing.avatarUrl,
+      };
+    } else {
+      const [created] = await db
+        .insert(users)
+        .values({
+          uid: req.dbUser.uid,
+          email: req.dbUser.email,
+          displayName: req.dbUser.displayName,
+          passwordHash: null,
+          authProvider: req.dbUser.authProvider,
+          role: req.dbUser.role,
+          learningLevel: req.dbUser.learningLevel,
+          dailyGoalMinutes: req.dbUser.dailyGoalMinutes,
+          streakDays: req.dbUser.streakDays,
+          totalHours: req.dbUser.totalHours,
+          bio: req.dbUser.bio,
+          avatarUrl: req.dbUser.avatarUrl,
+        })
+        .returning();
+      if (created) {
+        req.dbUser = { ...req.dbUser, id: created.id, uid: created.uid };
+      }
+    }
+  } catch (error) {
+    console.error('[SYNC DB USER WARNING]', error);
+  }
+}
+
+async function syncDbUser(req: AuthRequest, _res: Response, next: NextFunction): Promise<void> {
+  await syncDbUserRecord(req);
+  next();
+}
+
 // Lazy seed helper (never runs at startup or probes DB eagerly)
-async function safeEnsureSeed(_req: Request, _res: Response, next: NextFunction): Promise<void> {
+async function safeEnsureSeed(req: AuthRequest, _res: Response, next: NextFunction): Promise<void> {
+  if (!isDbConfigured()) {
+    next();
+    return;
+  }
   try {
     await ensureCurriculumSeeded();
+    await syncDbUserRecord(req);
     next();
   } catch (error) {
     console.error('Lazy seed error:', error);
@@ -171,183 +228,11 @@ app.post('/api/contact', async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// Database-Backed Authentication (No External OAuth Popup Required)
+// Open Workspace Profile (No Authentication Required)
 // ---------------------------------------------------------------------------
 
-const INITIAL_ADMIN_EMAIL = (process.env['ADMIN_EMAIL'] ?? 'naseerhusain1068@gmail.com')
-  .trim()
-  .toLowerCase();
-
-const registerSchema = z.object({
-  displayName: z.string().trim().min(2, 'Name must be at least 2 characters.').max(80),
-  email: z.string().trim().email('Please enter a valid email address.').max(180),
-  password: z.string().min(6, 'Password must be at least 6 characters.').max(128),
-  role: z.enum(['student', 'teacher']).default('student'),
-});
-
-const loginSchema = z.object({
-  email: z.string().trim().email('Please enter a valid email address.').max(180),
-  password: z.string().min(1, 'Please enter your password.').max(128),
-});
-
-function ensureDbConfigured(res: Response): boolean {
-  if (!process.env['SQL_HOST'] || !process.env['SQL_DB_NAME']) {
-    res.status(503).json({
-      error:
-        'Database is not configured on this server. Set SQL_HOST, SQL_USER, SQL_PASSWORD, and SQL_DB_NAME (plus SQL_PORT and SQL_SSL=require for Supabase) in your hosting environment variables.',
-    });
-    return false;
-  }
-  return true;
-}
-
-app.post('/api/auth/register', async (req, res) => {
-  if (!ensureDbConfigured(res)) return;
-  try {
-    const data = registerSchema.parse(req.body);
-    const normalizedEmail = data.email.toLowerCase();
-
-    const existingRows = await db
-      .select()
-      .from(users)
-      .where(eq(users.email, normalizedEmail))
-      .limit(1);
-
-    let account = existingRows[0];
-    if (account) {
-      // Allow a passwordless legacy account (created prior to DB auth) to set its password once
-      if (account.passwordHash) {
-        res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
-        return;
-      }
-      const passwordHash = await hashPassword(data.password);
-      const [claimed] = await db
-        .update(users)
-        .set({
-          displayName: data.displayName || account.displayName,
-          passwordHash,
-          authProvider: 'database',
-          updatedAt: new Date(),
-        })
-        .where(eq(users.id, account.id))
-        .returning();
-      account = claimed;
-    } else {
-      const passwordHash = await hashPassword(data.password);
-      const uid = `db_${crypto.randomUUID()}`;
-      const assignedRole =
-        normalizedEmail === INITIAL_ADMIN_EMAIL ? 'admin' : data.role;
-      const [created] = await db
-        .insert(users)
-        .values({
-          uid,
-          email: normalizedEmail,
-          displayName: data.displayName,
-          passwordHash,
-          authProvider: 'database',
-          role: assignedRole,
-          learningLevel: 'Intermediate',
-          dailyGoalMinutes: 60,
-          streakDays: 1,
-          totalHours: 0,
-        })
-        .returning();
-      account = created;
-    }
-
-    const token = generateSessionToken();
-    await createDatabaseSession(account.id, token);
-    res.status(201).json({ token, user: sanitizeUser(account) });
-  } catch (error) {
-    handleError(res, error, 'Unable to create account.');
-  }
-});
-
-app.post('/api/auth/login', async (req, res) => {
-  if (!ensureDbConfigured(res)) return;
-  try {
-    const data = loginSchema.parse(req.body);
-    const normalizedEmail = data.email.toLowerCase();
-
-    const rows = await db
-      .select()
-      .from(users)
-      .where(eq(users.email, normalizedEmail))
-      .limit(1);
-
-    const account = rows[0];
-    if (!account) {
-      res.status(401).json({ error: 'No account found with that email. Please create one first.' });
-      return;
-    }
-
-    if (!account.passwordHash) {
-      res.status(409).json({
-        error: 'This account does not have a password yet. Switch to Create Account with this email to set your password.',
-      });
-      return;
-    }
-
-    const valid = await verifyPassword(data.password, account.passwordHash);
-    if (!valid) {
-      res.status(401).json({ error: 'Incorrect email or password.' });
-      return;
-    }
-
-    const token = generateSessionToken();
-    await createDatabaseSession(account.id, token);
-    res.json({ token, user: sanitizeUser(account) });
-  } catch (error) {
-    handleError(res, error, 'Unable to sign in.');
-  }
-});
-
-app.post('/api/auth/guest', async (_req, res) => {
-  if (!ensureDbConfigured(res)) return;
-  try {
-    const suffix = crypto.randomBytes(3).toString('hex');
-    const uid = `guest_${crypto.randomUUID()}`;
-    const [guestUser] = await db
-      .insert(users)
-      .values({
-        uid,
-        email: `guest-${suffix}@studyai.local`,
-        displayName: `Scholar ${suffix.toUpperCase()}`,
-        passwordHash: null,
-        authProvider: 'guest',
-        role: 'student',
-        learningLevel: 'Intermediate',
-        dailyGoalMinutes: 60,
-        streakDays: 1,
-        totalHours: 0,
-      })
-      .returning();
-
-    const token = generateSessionToken();
-    await createDatabaseSession(guestUser.id, token);
-    res.status(201).json({ token, user: sanitizeUser(guestUser) });
-  } catch (error) {
-    handleError(res, error, 'Unable to open student workspace.');
-  }
-});
-
-app.post('/api/auth/logout', requireAuth, async (req: AuthRequest, res) => {
-  try {
-    if (req.sessionTokenHash) {
-      await db.delete(userSessions).where(eq(userSessions.tokenHash, req.sessionTokenHash));
-    }
-    res.json({ ok: true });
-  } catch (error) {
-    handleError(res, error, 'Failed to sign out.');
-  }
-});
-
-// ---------------------------------------------------------------------------
-// Authenticated profile
-// ---------------------------------------------------------------------------
-
-app.get('/api/me', requireAuth, async (req: AuthRequest, res) => {
-  res.json({ user: req.dbUser });
+app.get('/api/me', (_req, res) => {
+  res.json({ user: getWorkspaceUser() });
 });
 
 const updateProfileSchema = z.object({
@@ -356,21 +241,32 @@ const updateProfileSchema = z.object({
   dailyGoalMinutes: z.number().int().min(10).max(480).optional(),
 });
 
-app.patch('/api/me', requireAuth, async (req: AuthRequest, res) => {
+app.patch('/api/me', async (req, res) => {
   try {
     const data = updateProfileSchema.parse(req.body);
-    const user = req.dbUser!;
-    const [updated] = await db
-      .update(users)
-      .set({
-        displayName: data.displayName ?? user.displayName,
-        bio: data.bio ?? user.bio,
-        dailyGoalMinutes: data.dailyGoalMinutes ?? user.dailyGoalMinutes,
-        updatedAt: new Date(),
-      })
-      .where(eq(users.id, user.id))
-      .returning();
-    res.json({ user: sanitizeUser(updated) });
+    const nextUser = updateWorkspaceUser({
+      displayName: data.displayName,
+      bio: data.bio,
+      dailyGoalMinutes: data.dailyGoalMinutes,
+    });
+
+    if (isDbConfigured()) {
+      try {
+        await db
+          .update(users)
+          .set({
+            displayName: nextUser.displayName,
+            bio: nextUser.bio,
+            dailyGoalMinutes: nextUser.dailyGoalMinutes,
+            updatedAt: new Date(),
+          })
+          .where(eq(users.email, nextUser.email));
+      } catch (error) {
+        console.error('[PROFILE DB SYNC WARNING]', error);
+      }
+    }
+
+    res.json({ user: { ...nextUser } });
   } catch (error) {
     handleError(res, error, 'Failed to update profile.');
   }
@@ -514,7 +410,7 @@ app.get('/api/dashboard', requireAuth, safeEnsureSeed, async (req: AuthRequest, 
   }
 });
 
-app.post('/api/recommendations/:id/status', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/recommendations/:id/status', requireAuth, syncDbUser, async (req: AuthRequest, res) => {
   try {
     const id = parseIntId(String(req.params['id'] ?? ''));
     if (!id) {
@@ -582,7 +478,7 @@ const topicProgressSchema = z.object({
   minutesAdded: z.number().int().min(0).max(240).default(15),
 });
 
-app.post('/api/progress/topic', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/progress/topic', requireAuth, syncDbUser, async (req: AuthRequest, res) => {
   try {
     const user = req.dbUser!;
     const data = topicProgressSchema.parse(req.body);
@@ -741,7 +637,7 @@ const generateAssessmentSchema = z.object({
   questionCount: z.number().int().min(3).max(10).default(5),
 });
 
-app.post('/api/assessments/generate', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/assessments/generate', requireAuth, syncDbUser, async (req: AuthRequest, res) => {
   try {
     const data = generateAssessmentSchema.parse(req.body);
     const [subject] = await db.select().from(subjects).where(eq(subjects.id, data.subjectId)).limit(1);
@@ -817,7 +713,7 @@ const submitAssessmentSchema = z.object({
     .min(1),
 });
 
-app.post('/api/assessments/:id/submit', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/assessments/:id/submit', requireAuth, syncDbUser, async (req: AuthRequest, res) => {
   try {
     const id = parseIntId(String(req.params['id'] ?? ''));
     if (!id) {
@@ -1094,7 +990,7 @@ app.get('/api/analytics', requireAuth, safeEnsureSeed, async (req: AuthRequest, 
 // STARK AI Tutor
 // ---------------------------------------------------------------------------
 
-app.get('/api/tutor/messages', requireAuth, async (req: AuthRequest, res) => {
+app.get('/api/tutor/messages', requireAuth, syncDbUser, async (req: AuthRequest, res) => {
   try {
     const messages = await db
       .select()
@@ -1112,7 +1008,7 @@ const tutorChatSchema = z.object({
   topicContext: z.string().trim().max(120).optional(),
 });
 
-app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/tutor/chat', requireAuth, syncDbUser, async (req: AuthRequest, res) => {
   try {
     const user = req.dbUser!;
     const data = tutorChatSchema.parse(req.body);
@@ -1171,7 +1067,7 @@ app.post('/api/tutor/chat', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
-app.delete('/api/tutor/messages', requireAuth, async (req: AuthRequest, res) => {
+app.delete('/api/tutor/messages', requireAuth, syncDbUser, async (req: AuthRequest, res) => {
   try {
     await db.delete(tutorMessages).where(eq(tutorMessages.userId, req.dbUser!.id));
     res.json({ ok: true });
@@ -1211,6 +1107,7 @@ app.get('/api/materials', requireAuth, safeEnsureSeed, async (req: AuthRequest, 
 app.post(
   '/api/materials/upload',
   requireAuth,
+  syncDbUser,
   (req, res, next) => {
     upload.single('file')(req, res, (err) => {
       if (err) {
@@ -1279,7 +1176,7 @@ async function getAccessibleMaterial(materialId: number, user: AuthRequest['dbUs
   return null;
 }
 
-app.post('/api/materials/:id/ask', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/materials/:id/ask', requireAuth, syncDbUser, async (req: AuthRequest, res) => {
   try {
     const id = parseIntId(String(req.params['id'] ?? ''));
     if (!id) {
@@ -1303,7 +1200,7 @@ app.post('/api/materials/:id/ask', requireAuth, async (req: AuthRequest, res) =>
   }
 });
 
-app.post('/api/materials/:id/summarize', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/materials/:id/summarize', requireAuth, syncDbUser, async (req: AuthRequest, res) => {
   try {
     const id = parseIntId(String(req.params['id'] ?? ''));
     if (!id) {
@@ -1329,7 +1226,7 @@ app.post('/api/materials/:id/summarize', requireAuth, async (req: AuthRequest, r
   }
 });
 
-app.post('/api/materials/:id/quiz', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/materials/:id/quiz', requireAuth, syncDbUser, async (req: AuthRequest, res) => {
   try {
     const id = parseIntId(String(req.params['id'] ?? ''));
     if (!id) {
@@ -1476,7 +1373,7 @@ const createClassSchema = z.object({
   description: z.string().trim().max(300).default(''),
 });
 
-app.post('/api/teacher/classes', requireAuth, requireRole('teacher', 'admin'), async (req: AuthRequest, res) => {
+app.post('/api/teacher/classes', requireAuth, requireRole('teacher', 'admin'), syncDbUser, async (req: AuthRequest, res) => {
   try {
     const data = createClassSchema.parse(req.body);
     const joinCode = `ST-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
@@ -1515,7 +1412,7 @@ const createAssessmentSchema = z.object({
     .max(20),
 });
 
-app.post('/api/teacher/assessments', requireAuth, requireRole('teacher', 'admin'), async (req: AuthRequest, res) => {
+app.post('/api/teacher/assessments', requireAuth, requireRole('teacher', 'admin'), syncDbUser, async (req: AuthRequest, res) => {
   try {
     const data = createAssessmentSchema.parse(req.body);
     const [created] = await db

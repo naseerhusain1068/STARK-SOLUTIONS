@@ -17,7 +17,7 @@ export const users = pgTable('users', {
   email: text('email').notNull(),
   displayName: text('display_name').notNull().default('Learner'),
   passwordHash: text('password_hash'),
-  authProvider: text('auth_provider').notNull().default('database'), // 'database' | 'firebase' | 'guest'
+  authProvider: text('auth_provider').notNull().default('database'), // 'open' | 'database' | 'guest'
   role: text('role').notNull().default('student'), // 'student' | 'teacher' | 'admin'
   learningLevel: text('learning_level').notNull().default('Intermediate'),
   dailyGoalMinutes: integer('daily_goal_minutes').notNull().default(60),
